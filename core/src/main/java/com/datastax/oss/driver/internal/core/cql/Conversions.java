@@ -468,8 +468,13 @@ public class Conversions {
     if (newResultMetadataId != null) {
       ByteBuffer id = ByteBuffer.wrap(newResultMetadataId).asReadOnlyBuffer();
       if (preparedStatement instanceof DefaultPreparedStatement) {
-        ((DefaultPreparedStatement) preparedStatement)
-            .setResultMetadata(id, definitions, trieRows.layout);
+        if (requestResultMetadata != null) {
+          ((DefaultPreparedStatement) preparedStatement)
+              .compareAndSetResultMetadata(requestResultMetadata, id, definitions, trieRows.layout);
+        } else {
+          ((DefaultPreparedStatement) preparedStatement)
+              .setResultMetadata(id, definitions, trieRows.layout);
+        }
       } else {
         preparedStatement.setResultMetadata(id, definitions);
       }

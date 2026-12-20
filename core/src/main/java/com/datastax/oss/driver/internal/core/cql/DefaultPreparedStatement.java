@@ -170,6 +170,19 @@ public class DefaultPreparedStatement implements PreparedStatement {
   }
 
   /**
+   * Atomically replaces the result metadata and {@code TRIE_ROWS} layout only if the current
+   * snapshot is still {@code expected}.
+   */
+  public boolean compareAndSetResultMetadata(
+      @NonNull ResultMetadata expected,
+      @NonNull ByteBuffer newResultMetadataId,
+      @NonNull ColumnDefinitions newResultSetDefinitions,
+      TrieLayoutDescriptor trieLayout) {
+    return resultMetadata.compareAndSet(
+        expected, new ResultMetadata(newResultMetadataId, newResultSetDefinitions, trieLayout));
+  }
+
+  /**
    * Caches the {@code TRIE_ROWS} layout for {@code expected}; does nothing if the result metadata
    * was replaced since {@code expected} was read, or already has a layout.
    */

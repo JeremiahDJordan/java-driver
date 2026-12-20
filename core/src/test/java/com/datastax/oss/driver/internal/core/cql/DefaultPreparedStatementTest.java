@@ -65,4 +65,27 @@ public class DefaultPreparedStatementTest {
     assertThat(ps.getResultMetadataSnapshot().getTrieLayout()).isNull();
     assertThat(ps.getResultMetadataSnapshot().getResultMetadataId()).isEqualTo(ID1);
   }
+
+  @Test
+  public void should_not_replace_result_metadata_with_stale_snapshot() {
+    DefaultPreparedStatement ps = preparedStatement(ID1, specs("ck", "v"));
+    DefaultPreparedStatement.ResultMetadata stale = ps.getResultMetadataSnapshot();
+    ps.clearTrieLayout();
+
+    assertThat(
+            ps.compareAndSetResultMetadata(
+                stale, ID2, definitions(specs("ck", "v", "w")), layout(3)))
+        .isFalse();
+    DefaultPreparedStatement.ResultMetadata current = ps.getResultMetadataSnapshot();
+    assertThat(current.getResultMetadataId()).isEqualTo(ID1);
+    assertThat(current.getTrieLayout()).isNull();
+
+    assertThat(
+            ps.compareAndSetResultMetadata(
+                current, ID2, definitions(specs("ck", "v", "w")), layout(3)))
+        .isTrue();
+    DefaultPreparedStatement.ResultMetadata updated = ps.getResultMetadataSnapshot();
+    assertThat(updated.getResultMetadataId()).isEqualTo(ID2);
+    assertThat(updated.getTrieLayout()).isEqualTo(layout(3));
+  }
 }
