@@ -265,6 +265,51 @@ public class TrieProtocolCodecAndCursorTest {
   }
 
   @Test
+  public void should_reject_duplicate_and_excess_column_remap_slots() {
+    List<TrieLayoutDescriptor.ProjectionSlot> slots =
+        Arrays.asList(
+            slot(TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE, -1),
+            slot(TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE, -1));
+    List<String> names = Arrays.asList("v", "w");
+
+    TrieRows duplicate =
+        mappingRows(slots, names, new int[][] {{}, {}}, new int[][] {{0, 1}, {1, 1}});
+    assertThatThrownBy(() -> decode(encode(duplicate)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Duplicate TRIE_ROWS column remap slot 1");
+    TrieRows skipped =
+        decode(
+            encode(new TrieRows(new RowsMetadata(2, null, null, null), null, duplicate.segments)));
+    assertThatThrownBy(
+            () -> skipped.rowIterator(duplicate.layout, definitions(slots, names), null).hasNext())
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Duplicate TRIE_ROWS column remap slot 1");
+
+    TrieRows excess =
+        mappingRows(slots, names, new int[][] {{}, {}}, new int[][] {{0, 1, 0}, {0, 1, 0}});
+    assertThatThrownBy(() -> decode(encode(excess)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("3 entries for 2 projection slots");
+  }
+
+  @Test
+  public void should_reject_layout_with_invalid_key_component_or_complex_kind() {
+    assertThatThrownBy(() -> decodeLayout(slot(TrieLayoutDescriptor.SOURCE_PK_COMP, 1)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("partition key component 1 of 1");
+    assertThatThrownBy(() -> decodeLayout(slot(TrieLayoutDescriptor.SOURCE_CK_COMP, 1)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("clustering key component 1 of 1");
+    assertThatThrownBy(
+            () ->
+                decodeLayout(
+                    new TrieLayoutDescriptor.ProjectionSlot(
+                        TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX, -1, (byte) 4, TEXT_TYPE)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Invalid complex kind 4");
+  }
+
+  @Test
   public void should_omit_layout_when_metadata_is_skipped() {
     List<TrieLayoutDescriptor.ProjectionSlot> slots =
         Arrays.asList(
@@ -936,6 +981,25 @@ public class TrieProtocolCodecAndCursorTest {
   private static TrieLayoutDescriptor.ProjectionSlot slot(byte sourceKind, int index) {
     return new TrieLayoutDescriptor.ProjectionSlot(
         sourceKind, index, TrieLayoutDescriptor.COMPLEX_NONE, null);
+  }
+
+  /** Encodes and decodes a layout over {@code (pk int, ck int)} projecting {@code slot}. */
+  private static TrieLayoutDescriptor decodeLayout(TrieLayoutDescriptor.ProjectionSlot slot) {
+    TrieLayoutDescriptor layout =
+        new TrieLayoutDescriptor(
+            TrieLayoutDescriptor.PARTITIONER_MURMUR3,
+            Collections.singletonList(INT_TYPE),
+            Collections.singletonList(
+                new TrieLayoutDescriptor.ClusteringComponent(INT_TYPE, false)),
+            Collections.singletonList(slot));
+    ByteBufPrimitiveCodec prim = new ByteBufPrimitiveCodec(UnpooledByteBufAllocator.DEFAULT);
+    ByteBuf buf = prim.allocate(layout.encodedSize(ProtocolConstants.Version.V5));
+    try {
+      layout.encode(buf, prim, ProtocolConstants.Version.V5);
+      return TrieLayoutDescriptor.decode(buf, prim, ProtocolConstants.Version.V5);
+    } finally {
+      buf.release();
+    }
   }
 
   /**

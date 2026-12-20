@@ -237,7 +237,7 @@ public final class TrieRows extends Result {
   public int totalRowCount() {
     int total = 0;
     for (int i = 0; i < segments.size(); i++) {
-      total += segments.get(i).segmentRowCount;
+      total = Math.addExact(total, segments.get(i).segmentRowCount);
     }
     return total;
   }
@@ -401,6 +401,7 @@ public final class TrieRows extends Result {
         if ((flags & SEGMENT_FLAG_HAS_COLUMN_REMAP) != 0) {
           int staticCount = VIntCoding.readUnsignedVInt32(source, decoder);
           checkCountWithinSource(source, staticCount * 2L, "staticColumnMap");
+          checkColumnMapCount(staticCount, layout);
           sTrie = new int[staticCount];
           sSlots = new int[staticCount];
           for (int s = 0; s < staticCount; s++) {
@@ -410,6 +411,7 @@ public final class TrieRows extends Result {
 
           int regularCount = VIntCoding.readUnsignedVInt32(source, decoder);
           checkCountWithinSource(source, regularCount * 2L, "regularColumnMap");
+          checkColumnMapCount(regularCount, layout);
           rTrie = new int[regularCount];
           rSlots = new int[regularCount];
           for (int r = 0; r < regularCount; r++) {
@@ -417,8 +419,9 @@ public final class TrieRows extends Result {
             rSlots[r] = VIntCoding.readUnsignedVInt32(source, decoder);
           }
           if (layout != null) {
-            checkResultSlots(sSlots, layout);
-            checkResultSlots(rSlots, layout);
+            boolean[] mapped = new boolean[layout.projectionSlots.size()];
+            checkResultSlots(sSlots, mapped);
+            checkResultSlots(rSlots, mapped);
           }
         }
 
@@ -439,13 +442,30 @@ public final class TrieRows extends Result {
       return new TrieRows(metadata, layout, segments);
     }
 
-    private static void checkResultSlots(int[] resultSlots, TrieLayoutDescriptor layout) {
-      int slotCount = layout.projectionSlots.size();
+    /** A column map has at most one entry per projection slot. */
+    private static void checkColumnMapCount(int count, TrieLayoutDescriptor layout) {
+      if (layout != null && count > layout.projectionSlots.size()) {
+        throw new IllegalArgumentException(
+            "TRIE_ROWS column map has "
+                + count
+                + " entries for "
+                + layout.projectionSlots.size()
+                + " projection slots");
+      }
+    }
+
+    private static void checkResultSlots(int[] resultSlots, boolean[] mapped) {
+      int slotCount = mapped.length;
       for (int k = 0; k < resultSlots.length; k++) {
-        if (resultSlots[k] < 0 || resultSlots[k] >= slotCount) {
+        int slot = resultSlots[k];
+        if (slot < 0 || slot >= slotCount) {
           throw new IllegalArgumentException(
-              "TRIE_ROWS column remap slot " + resultSlots[k] + " out of range for " + slotCount);
+              "TRIE_ROWS column remap slot " + slot + " out of range for " + slotCount);
         }
+        if (mapped[slot]) {
+          throw new IllegalArgumentException("Duplicate TRIE_ROWS column remap slot " + slot);
+        }
+        mapped[slot] = true;
       }
     }
 
@@ -650,10 +670,6 @@ public final class TrieRows extends Result {
         }
         this.cursor = new OnDiskTrieCursor(seg.liveTrieBytes, rootPos, seg.isReversed());
       } else {
-        if (seg.isReversed()) {
-          throw new IllegalArgumentException(
-              "REVERSED flag is not supported on multi-partition TRIE_ROWS segments");
-        }
         this.cursor = new OnDiskTrieCursor(seg.liveTrieBytes, rootPos, false);
       }
       this.hasPendingEntry = this.cursor.nextPayload();
@@ -703,6 +719,9 @@ public final class TrieRows extends Result {
                   + slotIdx
                   + " of source kind "
                   + slot.sourceKind);
+        }
+        if (slotTrieColIds[slotIdx] != -1) {
+          throw new IllegalArgumentException("Duplicate TRIE_ROWS column remap slot " + slotIdx);
         }
         slotTrieColIds[slotIdx] = trieColIds[k];
         if (!trieToSlot.containsKey(trieColIds[k])) {

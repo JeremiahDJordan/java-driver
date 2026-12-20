@@ -36,7 +36,7 @@ import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReference;
 import net.jcip.annotations.ThreadSafe;
 
 @ThreadSafe
@@ -46,7 +46,7 @@ public class DefaultPreparedStatement implements PreparedStatement {
   private final RepreparePayload repreparePayload;
   private final ColumnDefinitions variableDefinitions;
   private final List<Integer> partitionKeyIndices;
-  private volatile ResultMetadata resultMetadata;
+  private final AtomicReference<ResultMetadata> resultMetadata;
   private final CodecRegistry codecRegistry;
   private final ProtocolVersion protocolVersion;
   private final String executionProfileNameForBoundStatements;
@@ -93,7 +93,8 @@ public class DefaultPreparedStatement implements PreparedStatement {
     // the map in DefaultSession if no client reference the PreparedStatement anymore.
     this.repreparePayload = new RepreparePayload(id, query, keyspace, customPayloadForPrepare);
     this.variableDefinitions = variableDefinitions;
-    this.resultMetadata = new ResultMetadata(resultMetadataId, resultSetDefinitions, null);
+    this.resultMetadata =
+        new AtomicReference<>(new ResultMetadata(resultMetadataId, resultSetDefinitions, null));
 
     this.executionProfileNameForBoundStatements = executionProfileNameForBoundStatements;
     this.executionProfileForBoundStatements = executionProfileForBoundStatements;
@@ -139,40 +140,58 @@ public class DefaultPreparedStatement implements PreparedStatement {
 
   @Override
   public ByteBuffer getResultMetadataId() {
-    return resultMetadata.resultMetadataId;
-  }
-
-  /**
-   * Returns the {@code TRIE_ROWS} layout cached for {@code resultMetadataId}, or null if none is
-   * cached for that id.
-   */
-  public TrieLayoutDescriptor getTrieLayout(ByteBuffer resultMetadataId) {
-    ResultMetadata current = this.resultMetadata;
-    return Objects.equals(current.resultMetadataId, resultMetadataId) ? current.trieLayout : null;
-  }
-
-  /**
-   * Caches the {@code TRIE_ROWS} layout for {@code resultMetadataId}; ignored if the statement's
-   * result metadata has since moved to another id.
-   */
-  public void setTrieLayout(ByteBuffer resultMetadataId, TrieLayoutDescriptor trieLayout) {
-    ResultMetadata current = this.resultMetadata;
-    if (Objects.equals(current.resultMetadataId, resultMetadataId)) {
-      this.resultMetadata =
-          new ResultMetadata(current.resultMetadataId, current.resultSetDefinitions, trieLayout);
-    }
+    return resultMetadata.get().resultMetadataId;
   }
 
   @NonNull
   @Override
   public ColumnDefinitions getResultSetDefinitions() {
-    return resultMetadata.resultSetDefinitions;
+    return resultMetadata.get().resultSetDefinitions;
+  }
+
+  /** Returns the current result metadata, to be used consistently for a single execution. */
+  @NonNull
+  public ResultMetadata getResultMetadataSnapshot() {
+    return resultMetadata.get();
   }
 
   @Override
   public void setResultMetadata(
       @NonNull ByteBuffer newResultMetadataId, @NonNull ColumnDefinitions newResultSetDefinitions) {
-    this.resultMetadata = new ResultMetadata(newResultMetadataId, newResultSetDefinitions, null);
+    setResultMetadata(newResultMetadataId, newResultSetDefinitions, null);
+  }
+
+  public void setResultMetadata(
+      @NonNull ByteBuffer newResultMetadataId,
+      @NonNull ColumnDefinitions newResultSetDefinitions,
+      TrieLayoutDescriptor trieLayout) {
+    resultMetadata.set(
+        new ResultMetadata(newResultMetadataId, newResultSetDefinitions, trieLayout));
+  }
+
+  /**
+   * Caches the {@code TRIE_ROWS} layout for {@code expected}; does nothing if the result metadata
+   * was replaced since {@code expected} was read, or already has a layout.
+   */
+  public boolean cacheTrieLayout(
+      @NonNull ResultMetadata expected, @NonNull TrieLayoutDescriptor trieLayout) {
+    return expected.trieLayout == null
+        && resultMetadata.compareAndSet(
+            expected,
+            new ResultMetadata(
+                expected.resultMetadataId, expected.resultSetDefinitions, trieLayout));
+  }
+
+  /**
+   * Drops the cached {@code TRIE_ROWS} layout, so that a layout read from an earlier snapshot can
+   * no longer be cached.
+   */
+  public void clearTrieLayout() {
+    ResultMetadata current;
+    do {
+      current = resultMetadata.get();
+    } while (!resultMetadata.compareAndSet(
+        current, new ResultMetadata(current.resultMetadataId, current.resultSetDefinitions, null)));
   }
 
   @NonNull
@@ -233,10 +252,11 @@ public class DefaultPreparedStatement implements PreparedStatement {
     return this.repreparePayload;
   }
 
-  private static class ResultMetadata {
-    private ByteBuffer resultMetadataId;
-    private ColumnDefinitions resultSetDefinitions;
-    private TrieLayoutDescriptor trieLayout;
+  /** Immutable result metadata of a prepared statement. */
+  public static final class ResultMetadata {
+    private final ByteBuffer resultMetadataId;
+    private final ColumnDefinitions resultSetDefinitions;
+    private final TrieLayoutDescriptor trieLayout;
 
     private ResultMetadata(
         ByteBuffer resultMetadataId,
@@ -245,6 +265,19 @@ public class DefaultPreparedStatement implements PreparedStatement {
       this.resultMetadataId = resultMetadataId;
       this.resultSetDefinitions = resultSetDefinitions;
       this.trieLayout = trieLayout;
+    }
+
+    public ByteBuffer getResultMetadataId() {
+      return resultMetadataId;
+    }
+
+    public ColumnDefinitions getResultSetDefinitions() {
+      return resultSetDefinitions;
+    }
+
+    /** The {@code TRIE_ROWS} layout for {@link #getResultMetadataId()}, or null if not cached. */
+    public TrieLayoutDescriptor getTrieLayout() {
+      return trieLayout;
     }
   }
 }

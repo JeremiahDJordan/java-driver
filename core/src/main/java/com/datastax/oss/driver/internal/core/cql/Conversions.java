@@ -131,19 +131,52 @@ public class Conversions {
       DriverExecutionProfile config,
       InternalDriverContext context,
       DriverChannel channel) {
-    return toMessage(statement, config, context, channel != null && channel.isTrieFormatEnabled());
+    return toMessage(statement, config, context, channel, resultMetadataSnapshot(statement));
+  }
+
+  /**
+   * @param resultMetadata the result metadata of a bound statement's {@link
+   *     DefaultPreparedStatement}, read once for this execution; null for other statements.
+   */
+  public static Message toMessage(
+      Statement<?> statement,
+      DriverExecutionProfile config,
+      InternalDriverContext context,
+      DriverChannel channel,
+      DefaultPreparedStatement.ResultMetadata resultMetadata) {
+    return toMessage(
+        statement,
+        config,
+        context,
+        channel != null && channel.isTrieFormatEnabled(),
+        resultMetadata);
   }
 
   public static Message toMessage(
       Statement<?> statement, DriverExecutionProfile config, InternalDriverContext context) {
-    return toMessage(statement, config, context, false);
+    return toMessage(statement, config, context, false, resultMetadataSnapshot(statement));
+  }
+
+  /**
+   * Returns the current result metadata of a bound statement's {@link DefaultPreparedStatement}, or
+   * null for any other statement.
+   */
+  public static DefaultPreparedStatement.ResultMetadata resultMetadataSnapshot(Object statement) {
+    if (statement instanceof BoundStatement) {
+      PreparedStatement preparedStatement = ((BoundStatement) statement).getPreparedStatement();
+      if (preparedStatement instanceof DefaultPreparedStatement) {
+        return ((DefaultPreparedStatement) preparedStatement).getResultMetadataSnapshot();
+      }
+    }
+    return null;
   }
 
   private static Message toMessage(
       Statement<?> statement,
       DriverExecutionProfile config,
       InternalDriverContext context,
-      boolean trieFormatEnabled) {
+      boolean trieFormatEnabled,
+      DefaultPreparedStatement.ResultMetadata resultMetadata) {
     ConsistencyLevelRegistry consistencyLevelRegistry = context.getConsistencyLevelRegistry();
     ConsistencyLevel consistency = statement.getConsistencyLevel();
     int consistencyCode =
@@ -209,12 +242,22 @@ public class Conversions {
         ensureAllSet(boundStatement);
       }
       PreparedStatement preparedStatement = boundStatement.getPreparedStatement();
-      ByteBuffer resultMetadataId = preparedStatement.getResultMetadataId();
+      ByteBuffer resultMetadataId;
+      ColumnDefinitions resultSetDefinitions;
+      TrieLayoutDescriptor trieLayout;
+      if (resultMetadata != null) {
+        resultMetadataId = resultMetadata.getResultMetadataId();
+        resultSetDefinitions = resultMetadata.getResultSetDefinitions();
+        trieLayout = resultMetadata.getTrieLayout();
+      } else {
+        resultMetadataId = preparedStatement.getResultMetadataId();
+        resultSetDefinitions = preparedStatement.getResultSetDefinitions();
+        trieLayout = null;
+      }
       // A TRIE_ROWS response without result metadata also omits its layout, so keep requesting
       // metadata until the layout for this result metadata id is cached.
       boolean skipMetadata =
-          preparedStatement.getResultSetDefinitions().size() > 0
-              && (!trieFormatEnabled || getTrieLayout(preparedStatement, resultMetadataId) != null);
+          resultSetDefinitions.size() > 0 && (!trieFormatEnabled || trieLayout != null);
       QueryOptions queryOptions =
           new QueryOptions(
               consistencyCode,
@@ -347,26 +390,26 @@ public class Conversions {
       ExecutionInfo executionInfo,
       CqlSession session,
       InternalDriverContext context) {
-    ByteBuffer resultMetadataId = null;
-    if (executionInfo.getRequest() instanceof BoundStatement) {
-      resultMetadataId =
-          ((BoundStatement) executionInfo.getRequest())
-              .getPreparedStatement()
-              .getResultMetadataId();
-    }
-    return toResultSet(result, executionInfo, session, context, resultMetadataId);
+    return toResultSet(
+        result,
+        executionInfo,
+        session,
+        context,
+        resultMetadataSnapshot(executionInfo.getRequest()));
   }
 
   /**
-   * @param requestResultMetadataId the {@code result_metadata_id} sent with the request, used to
-   *     resolve the cached layout of a {@code TRIE_ROWS} response without metadata.
+   * @param requestResultMetadata the result metadata the request was built from (see {@link
+   *     #toMessage(Statement, DriverExecutionProfile, InternalDriverContext, DriverChannel,
+   *     DefaultPreparedStatement.ResultMetadata)}), used to decode a {@code TRIE_ROWS} response
+   *     without metadata.
    */
   public static AsyncResultSet toResultSet(
       Result result,
       ExecutionInfo executionInfo,
       CqlSession session,
       InternalDriverContext context,
-      ByteBuffer requestResultMetadataId) {
+      DefaultPreparedStatement.ResultMetadata requestResultMetadata) {
     if (result instanceof Rows) {
       Rows rows = (Rows) result;
       Statement<?> statement = (Statement<?>) executionInfo.getRequest();
@@ -376,9 +419,23 @@ public class Conversions {
     } else if (result instanceof TrieRows) {
       TrieRows trieRows = (TrieRows) result;
       Statement<?> statement = (Statement<?>) executionInfo.getRequest();
-      ColumnDefinitions columnDefinitions =
-          getResultDefinitions(trieRows.getMetadata(), statement, context);
-      TrieLayoutDescriptor layout = resolveTrieLayout(trieRows, statement, requestResultMetadataId);
+      ColumnDefinitions columnDefinitions;
+      TrieLayoutDescriptor layout;
+      if (trieRows.layout == null) {
+        if (requestResultMetadata == null || requestResultMetadata.getTrieLayout() == null) {
+          ByteBuffer id =
+              (requestResultMetadata == null) ? null : requestResultMetadata.getResultMetadataId();
+          throw new IllegalStateException(
+              "Received TRIE_ROWS without metadata, but no layout is cached for result metadata id "
+                  + (id == null ? "null" : Bytes.toHexString(id)));
+        }
+        columnDefinitions = requestResultMetadata.getResultSetDefinitions();
+        layout = requestResultMetadata.getTrieLayout();
+      } else {
+        columnDefinitions = toColumnDefinitions(trieRows.metadata, context);
+        layout = trieRows.layout;
+        updateResultMetadata(trieRows, statement, columnDefinitions, requestResultMetadata);
+      }
       return new DefaultAsyncResultSet(
           columnDefinitions,
           executionInfo,
@@ -393,47 +450,34 @@ public class Conversions {
     }
   }
 
-  private static TrieLayoutDescriptor getTrieLayout(
-      PreparedStatement preparedStatement, ByteBuffer resultMetadataId) {
-    return (preparedStatement instanceof DefaultPreparedStatement)
-        ? ((DefaultPreparedStatement) preparedStatement).getTrieLayout(resultMetadataId)
-        : null;
-  }
-
   /**
-   * Returns the layout of {@code trieRows}: the one it carries, which is then cached on the
-   * prepared statement, or else the one cached for {@code requestResultMetadataId}.
+   * Records the result metadata and layout of a {@code TRIE_ROWS} response on the prepared
+   * statement: replaces both if the server signaled a schema change, otherwise caches the layout
+   * unless the result metadata changed since the request was built.
    */
-  private static TrieLayoutDescriptor resolveTrieLayout(
-      TrieRows trieRows, Statement<?> statement, ByteBuffer requestResultMetadataId) {
-    PreparedStatement preparedStatement =
-        (statement instanceof BoundStatement)
-            ? ((BoundStatement) statement).getPreparedStatement()
-            : null;
-    if (trieRows.layout == null) {
-      TrieLayoutDescriptor cached =
-          (preparedStatement == null)
-              ? null
-              : getTrieLayout(preparedStatement, requestResultMetadataId);
-      if (cached == null) {
-        throw new IllegalStateException(
-            "Received TRIE_ROWS without metadata, but no layout is cached for result metadata id "
-                + (requestResultMetadataId == null
-                    ? "null"
-                    : Bytes.toHexString(requestResultMetadataId)));
+  private static void updateResultMetadata(
+      TrieRows trieRows,
+      Statement<?> statement,
+      ColumnDefinitions definitions,
+      DefaultPreparedStatement.ResultMetadata requestResultMetadata) {
+    if (!(statement instanceof BoundStatement)) {
+      return;
+    }
+    PreparedStatement preparedStatement = ((BoundStatement) statement).getPreparedStatement();
+    byte[] newResultMetadataId = trieRows.metadata.newResultMetadataId;
+    if (newResultMetadataId != null) {
+      ByteBuffer id = ByteBuffer.wrap(newResultMetadataId).asReadOnlyBuffer();
+      if (preparedStatement instanceof DefaultPreparedStatement) {
+        ((DefaultPreparedStatement) preparedStatement)
+            .setResultMetadata(id, definitions, trieRows.layout);
+      } else {
+        preparedStatement.setResultMetadata(id, definitions);
       }
-      return cached;
-    }
-    if (preparedStatement instanceof DefaultPreparedStatement) {
-      byte[] newResultMetadataId = trieRows.metadata.newResultMetadataId;
+    } else if (requestResultMetadata != null
+        && preparedStatement instanceof DefaultPreparedStatement) {
       ((DefaultPreparedStatement) preparedStatement)
-          .setTrieLayout(
-              (newResultMetadataId == null)
-                  ? requestResultMetadataId
-                  : ByteBuffer.wrap(newResultMetadataId).asReadOnlyBuffer(),
-              trieRows.layout);
+          .cacheTrieLayout(requestResultMetadata, trieRows.layout);
     }
-    return trieRows.layout;
   }
 
   public static ColumnDefinitions getResultDefinitions(

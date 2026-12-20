@@ -168,8 +168,24 @@ public final class TrieLayoutDescriptor {
       RawType cellPathType = null;
       if (sourceKind == SOURCE_PK_COMP || sourceKind == SOURCE_CK_COMP) {
         idx = VIntCoding.readUnsignedVInt32(source, decoder);
+        int componentCount = (sourceKind == SOURCE_PK_COMP) ? pkCount : ckCount;
+        if (idx < 0 || idx >= componentCount) {
+          throw new IllegalArgumentException(
+              "Projection slot "
+                  + i
+                  + " references "
+                  + (sourceKind == SOURCE_PK_COMP ? "partition" : "clustering")
+                  + " key component "
+                  + idx
+                  + " of "
+                  + componentCount);
+        }
       } else if (sourceKind == SOURCE_STATIC_COMPLEX || sourceKind == SOURCE_REGULAR_COMPLEX) {
         complexKind = decoder.readByte(source);
+        if (complexKind < COMPLEX_MAP || complexKind > COMPLEX_UDT) {
+          throw new IllegalArgumentException(
+              "Invalid complex kind " + complexKind + " for projection slot " + i);
+        }
         cellPathType = RawType.decode(source, decoder, protocolVersion);
       } else if (sourceKind != SOURCE_STATIC_SIMPLE && sourceKind != SOURCE_REGULAR_SIMPLE) {
         throw new IllegalArgumentException("Invalid projection source kind: " + sourceKind);

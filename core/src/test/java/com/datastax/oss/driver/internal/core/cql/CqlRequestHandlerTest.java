@@ -23,6 +23,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -380,6 +381,128 @@ public class CqlRequestHandlerTest extends CqlRequestHandlerTestBase {
     }
   }
 
+  @Test
+  public void should_decode_trie_rows_without_metadata_with_the_metadata_sent_in_the_request() {
+    DefaultPreparedStatement ps =
+        preparedStatement(Bytes.fromHexString("0x0101"), specs("ck", "v"));
+    ps.cacheTrieLayout(ps.getResultMetadataSnapshot(), layout(2));
+    RequestHandlerTestHarness.Builder harnessBuilder = RequestHandlerTestHarness.builder();
+    PoolBehavior node1Behavior = harnessBuilder.customBehavior(node1);
+    try (RequestHandlerTestHarness harness = harnessBuilder.build()) {
+      when(node1Behavior.getChannel().isTrieFormatEnabled()).thenReturn(true);
+
+      CompletionStage<AsyncResultSet> resultSetFuture =
+          new CqlRequestHandler(ps.bind(), harness.getSession(), harness.getContext(), "test")
+              .handle();
+
+      // Another execution changes the result metadata while this one is in flight.
+      ps.setResultMetadata(
+          Bytes.fromHexString("0x0202"), definitions(specs("ck", "v", "w")), layout(3));
+      node1Behavior.setWriteSuccess();
+      node1Behavior.setResponseSuccess(
+          defaultFrameOf(trieRows(new RowsMetadata(2, null, null, null), null)));
+
+      assertThatStage(resultSetFuture)
+          .isSuccess(resultSet -> assertThat(values(resultSet)).containsExactly(1, 10));
+    }
+  }
+
+  @Test
+  public void should_request_trie_layout_again_after_repreparing() {
+    DefaultPreparedStatement ps =
+        preparedStatement(Bytes.fromHexString("0x0101"), specs("ck", "v"));
+    ps.cacheTrieLayout(ps.getResultMetadataSnapshot(), layout(2));
+    RequestHandlerTestHarness.Builder harnessBuilder = RequestHandlerTestHarness.builder();
+    PoolBehavior unprepared = harnessBuilder.customBehavior(node1);
+    PoolBehavior retry = harnessBuilder.customBehavior(node1);
+    retry.setWriteSuccess();
+    retry.setResponseSuccess(
+        defaultFrameOf(trieRows(new RowsMetadata(specs("ck", "v"), null, null, null), layout(2))));
+    try (RequestHandlerTestHarness harness = harnessBuilder.build()) {
+      when(unprepared.getChannel().isTrieFormatEnabled()).thenReturn(true);
+      when(retry.getChannel().isTrieFormatEnabled()).thenReturn(true);
+      ConcurrentMap<ByteBuffer, RepreparePayload> repreparePayloads = new ConcurrentHashMap<>();
+      repreparePayloads.put(ps.getId(), ps.getRepreparePayload());
+      when(harness.getSession().getRepreparePayloads()).thenReturn(repreparePayloads);
+
+      CompletionStage<AsyncResultSet> resultSetFuture =
+          new CqlRequestHandler(ps.bind(), harness.getSession(), harness.getContext(), "test")
+              .handle();
+
+      unprepared.mockFollowupRequest(
+          Prepare.class,
+          defaultFrameOf(new Prepared(Bytes.getArray(ps.getId()), null, null, null)));
+      unprepared.setWriteSuccess();
+      unprepared.setResponseSuccess(
+          defaultFrameOf(new Unprepared("mock message", Bytes.getArray(ps.getId()))));
+
+      assertThatStage(resultSetFuture)
+          .isSuccess(resultSet -> assertThat(values(resultSet)).containsExactly(1, 10));
+      ArgumentCaptor<Message> first = ArgumentCaptor.forClass(Message.class);
+      verify(unprepared.getChannel(), times(2))
+          .write(first.capture(), anyBoolean(), anyMap(), any(ResponseCallback.class));
+      assertThat(((Execute) first.getAllValues().get(0)).options.skipMetadata).isTrue();
+      ArgumentCaptor<Message> second = ArgumentCaptor.forClass(Message.class);
+      verify(retry.getChannel())
+          .write(second.capture(), anyBoolean(), anyMap(), any(ResponseCallback.class));
+      assertThat(((Execute) second.getValue()).options.skipMetadata).isFalse();
+    }
+  }
+
+  @Test
+  public void should_fail_trie_rows_without_metadata_for_simple_statement() {
+    try (RequestHandlerTestHarness harness =
+        RequestHandlerTestHarness.builder()
+            .withResponse(
+                node1, defaultFrameOf(trieRows(new RowsMetadata(2, null, null, null), null)))
+            .build()) {
+      when(harness.getChannel(node1).isTrieFormatEnabled()).thenReturn(true);
+
+      CompletionStage<AsyncResultSet> resultSetFuture =
+          new CqlRequestHandler(
+                  UNDEFINED_IDEMPOTENCE_STATEMENT,
+                  harness.getSession(),
+                  harness.getContext(),
+                  "test")
+              .handle();
+
+      assertThatStage(resultSetFuture)
+          .isFailed(
+              error ->
+                  assertThat(error)
+                      .isInstanceOf(IllegalStateException.class)
+                      .hasMessageContaining("no layout is cached"));
+    }
+  }
+
+  @Test
+  public void should_fail_trie_rows_on_connection_without_trie_format() {
+    try (RequestHandlerTestHarness harness =
+        RequestHandlerTestHarness.builder()
+            .withResponse(
+                node1,
+                defaultFrameOf(
+                    trieRows(new RowsMetadata(specs("ck", "v"), null, null, null), layout(2))))
+            .build()) {
+      when(harness.getChannel(node1).isTrieFormatEnabled()).thenReturn(false);
+
+      CompletionStage<AsyncResultSet> resultSetFuture =
+          new CqlRequestHandler(
+                  UNDEFINED_IDEMPOTENCE_STATEMENT,
+                  harness.getSession(),
+                  harness.getContext(),
+                  "test")
+              .handle();
+
+      assertThatStage(resultSetFuture)
+          .isFailed(
+              error ->
+                  assertThat(error)
+                      .isInstanceOf(IllegalStateException.class)
+                      .hasMessageContaining("did not negotiate TRIE_FORMAT"));
+    }
+  }
+
   /** Executes {@code statement} against a node answering {@code response}, returns the EXECUTE. */
   private Execute execute(
       BoundStatement statement,
@@ -402,19 +525,15 @@ public class CqlRequestHandlerTest extends CqlRequestHandlerTestBase {
     }
   }
 
-  private static DefaultPreparedStatement preparedStatement(
+  static DefaultPreparedStatement preparedStatement(
       ByteBuffer resultMetadataId, List<ColumnSpec> resultSpecs) {
-    List<ColumnDefinition> resultDefinitions = new ArrayList<>();
-    for (ColumnSpec spec : resultSpecs) {
-      resultDefinitions.add(new DefaultColumnDefinition(spec, null));
-    }
     return new DefaultPreparedStatement(
         Bytes.fromHexString("0xffff"),
         "SELECT ...",
         EmptyColumnDefinitions.INSTANCE,
         Collections.emptyList(),
         resultMetadataId,
-        DefaultColumnDefinitions.valueOf(resultDefinitions),
+        definitions(resultSpecs),
         null,
         Collections.emptyMap(),
         null,
@@ -434,7 +553,15 @@ public class CqlRequestHandlerTest extends CqlRequestHandlerTestBase {
         DefaultProtocolVersion.V5);
   }
 
-  private static List<ColumnSpec> specs(String... names) {
+  static ColumnDefinitions definitions(List<ColumnSpec> specs) {
+    List<ColumnDefinition> definitions = new ArrayList<>();
+    for (ColumnSpec spec : specs) {
+      definitions.add(new DefaultColumnDefinition(spec, null));
+    }
+    return DefaultColumnDefinitions.valueOf(definitions);
+  }
+
+  static List<ColumnSpec> specs(String... names) {
     RawType intType = RawType.PRIMITIVES.get(ProtocolConstants.DataType.INT);
     List<ColumnSpec> specs = new ArrayList<>();
     for (int i = 0; i < names.length; i++) {
@@ -454,7 +581,7 @@ public class CqlRequestHandlerTest extends CqlRequestHandlerTestBase {
   }
 
   /** Layout of {@code SELECT ck, v} or {@code SELECT ck, v, w} on {@code (pk, ck, v, w)}. */
-  private static TrieLayoutDescriptor layout(int columns) {
+  static TrieLayoutDescriptor layout(int columns) {
     RawType intType = RawType.PRIMITIVES.get(ProtocolConstants.DataType.INT);
     List<TrieLayoutDescriptor.ProjectionSlot> slots = new ArrayList<>();
     slots.add(

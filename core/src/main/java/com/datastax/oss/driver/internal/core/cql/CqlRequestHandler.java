@@ -27,7 +27,9 @@ import com.datastax.oss.driver.api.core.config.DefaultDriverOption;
 import com.datastax.oss.driver.api.core.config.DriverExecutionProfile;
 import com.datastax.oss.driver.api.core.connection.FrameTooLongException;
 import com.datastax.oss.driver.api.core.cql.AsyncResultSet;
+import com.datastax.oss.driver.api.core.cql.BoundStatement;
 import com.datastax.oss.driver.api.core.cql.ExecutionInfo;
+import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.datastax.oss.driver.api.core.cql.Statement;
 import com.datastax.oss.driver.api.core.metadata.Node;
 import com.datastax.oss.driver.api.core.metrics.DefaultNodeMetric;
@@ -65,7 +67,6 @@ import com.datastax.oss.driver.shaded.guava.common.base.Joiner;
 import com.datastax.oss.protocol.internal.Frame;
 import com.datastax.oss.protocol.internal.Message;
 import com.datastax.oss.protocol.internal.ProtocolConstants;
-import com.datastax.oss.protocol.internal.request.Execute;
 import com.datastax.oss.protocol.internal.request.Prepare;
 import com.datastax.oss.protocol.internal.response.Error;
 import com.datastax.oss.protocol.internal.response.Result;
@@ -293,11 +294,15 @@ public class CqlRequestHandler implements Throttled {
               .map((g) -> g.getDecoratedStatement(finalStatement, nodeRequestId))
               .orElse(finalStatement);
 
-      Message message = Conversions.toMessage(statement, executionProfile, context, channel);
+      DefaultPreparedStatement.ResultMetadata resultMetadata =
+          Conversions.resultMetadataSnapshot(statement);
+      Message message =
+          Conversions.toMessage(statement, executionProfile, context, channel, resultMetadata);
       NodeResponseCallback nodeResponseCallback =
           new NodeResponseCallback(
               statement,
               message,
+              resultMetadata,
               node,
               queryPlan,
               channel,
@@ -347,17 +352,9 @@ public class CqlRequestHandler implements Throttled {
     try {
       ExecutionInfo executionInfo =
           buildExecutionInfo(callback, resultMessage, responseFrame, schemaInAgreement);
-      byte[] requestResultMetadataId =
-          (callback.message instanceof Execute)
-              ? ((Execute) callback.message).resultMetadataId
-              : null;
       AsyncResultSet resultSet =
           Conversions.toResultSet(
-              resultMessage,
-              executionInfo,
-              session,
-              context,
-              (requestResultMetadataId == null) ? null : ByteBuffer.wrap(requestResultMetadataId));
+              resultMessage, executionInfo, session, context, callback.resultMetadata);
       if (result.complete(resultSet)) {
         cancelScheduledTasks();
         throttler.signalSuccess(this);
@@ -513,6 +510,9 @@ public class CqlRequestHandler implements Throttled {
     private final long nodeStartTimeNanos = System.nanoTime();
     private final Statement<?> statement;
     private final Message message;
+    // The prepared statement's result metadata the request was built from, null if not a bound
+    // statement of a DefaultPreparedStatement.
+    private final DefaultPreparedStatement.ResultMetadata resultMetadata;
     private final Node node;
     private final Queue<Node> queryPlan;
     private final DriverChannel channel;
@@ -528,6 +528,7 @@ public class CqlRequestHandler implements Throttled {
     private NodeResponseCallback(
         Statement<?> statement,
         Message message,
+        DefaultPreparedStatement.ResultMetadata resultMetadata,
         Node node,
         Queue<Node> queryPlan,
         DriverChannel channel,
@@ -537,6 +538,7 @@ public class CqlRequestHandler implements Throttled {
         String logPrefix) {
       this.statement = statement;
       this.message = message;
+      this.resultMetadata = resultMetadata;
       this.node = node;
       this.queryPlan = queryPlan;
       this.channel = channel;
@@ -691,6 +693,9 @@ public class CqlRequestHandler implements Throttled {
           session
               .setKeyspace(CqlIdentifier.fromInternal(setKeyspace.keyspace))
               .whenComplete((v, error) -> setFinalResult(setKeyspace, responseFrame, true, this));
+        } else if (responseMessage instanceof TrieRows && !channel.isTrieFormatEnabled()) {
+          throw new IllegalStateException(
+              "Received TRIE_ROWS on a connection that did not negotiate TRIE_FORMAT");
         } else if (responseMessage instanceof Result) {
           LOG.trace("[{}] Got result, completing", logPrefix);
           setFinalResult((Result) responseMessage, responseFrame, true, this);
@@ -711,6 +716,15 @@ public class CqlRequestHandler implements Throttled {
       } catch (Throwable t) {
         trackNodeError(node, t, nodeResponseTimeNanos);
         setFinalError(statement, t, node, execution);
+      }
+    }
+
+    private void clearTrieLayout(Statement<?> statement) {
+      if (statement instanceof BoundStatement) {
+        PreparedStatement preparedStatement = ((BoundStatement) statement).getPreparedStatement();
+        if (preparedStatement instanceof DefaultPreparedStatement) {
+          ((DefaultPreparedStatement) preparedStatement).clearTrieLayout();
+        }
       }
     }
 
@@ -785,6 +799,9 @@ public class CqlRequestHandler implements Throttled {
                       setFinalError(statement, illegalStateException, node, execution);
                     }
                     LOG.trace("[{}] Reprepare sucessful, retrying", logPrefix);
+                    // The statement may have been reprepared against a recreated table with the
+                    // same result metadata id, so request the layout again.
+                    clearTrieLayout(statement);
                     sendRequest(statement, node, queryPlan, execution, retryCount, false);
                   }
                   return null;
