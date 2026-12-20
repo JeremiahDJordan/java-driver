@@ -25,8 +25,12 @@ import com.datastax.oss.driver.api.core.DefaultProtocolVersion;
 import com.datastax.oss.driver.api.core.cql.BatchStatement;
 import com.datastax.oss.driver.api.core.cql.BatchType;
 import com.datastax.oss.driver.api.core.cql.BoundStatement;
+import com.datastax.oss.driver.api.core.cql.ColumnDefinition;
 import com.datastax.oss.driver.api.core.cql.ColumnDefinitions;
 import com.datastax.oss.driver.api.core.cql.Row;
+import com.datastax.oss.driver.api.core.data.CqlVector;
+import com.datastax.oss.driver.api.core.type.codec.TypeCodec;
+import com.datastax.oss.driver.api.core.type.codec.TypeCodecs;
 import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
 import com.datastax.oss.driver.internal.core.cql.DefaultColumnDefinition;
 import com.datastax.oss.driver.internal.core.cql.DefaultColumnDefinitions;
@@ -824,6 +828,264 @@ public class TrieProtocolCodecAndCursorTest {
         new byte[] {(byte) 0xC4, 0x7F, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0x81, 0x00};
     assertThatThrownBy(() -> ByteComparableCodec.decodeType(decimalType, badDec))
         .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  public void should_round_trip_and_emit_rows_in_row_order_with_vector_column() {
+    int dims = 1536;
+    int[] pksInScoreOrder = {4, 2, 5, 1, 3};
+    TrieRows decoded = roundTrip(annTopKRows(dims, pksInScoreOrder));
+
+    assertThat(decoded.segments).hasSize(1);
+    assertThat(decoded.segments.get(0).hasRowOrder()).isTrue();
+    CountingIterator<Row> it = decoded.rowIterator(annTopKDefinitions(dims), null);
+    assertThat(it.remaining()).isEqualTo(pksInScoreOrder.length);
+    List<Row> rows = new ArrayList<>();
+    it.forEachRemaining(rows::add);
+    assertThat(rows).hasSize(pksInScoreOrder.length);
+
+    TypeCodec<CqlVector<Float>> vectorCodec = TypeCodecs.vectorOf(dims, TypeCodecs.FLOAT);
+    for (int i = 0; i < pksInScoreOrder.length; i++) {
+      int pk = pksInScoreOrder[i];
+      Row row = rows.get(i);
+      assertThat(row.getBytesUnsafe(0).getInt(0)).isEqualTo(pk);
+      assertThat(StandardCharsets.UTF_8.decode(row.getBytesUnsafe(1)).toString())
+          .isEqualTo("title-" + pk);
+      assertThat(row.getBytesUnsafe(2)).isEqualTo(ByteBuffer.wrap(vectorBytes(dims, pk)));
+      CqlVector<Float> vector =
+          vectorCodec.decode(row.getBytesUnsafe(2), DefaultProtocolVersion.V5);
+      assertThat(vector.size()).isEqualTo(dims);
+      assertThat(vector.get(0)).isEqualTo(pk * 10_000f);
+      assertThat(vector.get(dims - 1)).isEqualTo(pk * 10_000f + dims - 1);
+    }
+  }
+
+  @Test
+  public void should_reject_invalid_row_order() {
+    TrieRows valid = annTopKRows(4, new int[] {3, 1, 2});
+    byte[] encoded = encode(valid);
+    int n = 3;
+
+    byte[] duplicate = encoded.clone();
+    duplicate[encoded.length - 1] = duplicate[encoded.length - 2];
+    assertThatThrownBy(() -> decode(duplicate))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Duplicate rowOrder index");
+
+    byte[] outOfRange = encoded.clone();
+    outOfRange[encoded.length - 1] = (byte) n;
+    assertThatThrownBy(() -> decode(outOfRange))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Out-of-range rowOrder index");
+
+    byte[] truncated = Arrays.copyOf(encoded, encoded.length - 2);
+    assertThatThrownBy(() -> decode(truncated))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Truncated rowOrder");
+
+    int flagsOffset = segmentFlagsOffset(valid);
+    byte[] unknownFlag = encoded.clone();
+    unknownFlag[flagsOffset] |= 0x10;
+    assertThatThrownBy(() -> decode(unknownFlag))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Unknown TRIE_ROWS segment flags");
+  }
+
+  @Test
+  public void should_reject_row_order_on_multi_segment_rows() {
+    TrieRows single = annTopKRows(4, new int[] {2, 1});
+    TrieRows.Segment seg = single.segments.get(0);
+    TrieRows.Segment plain =
+        new TrieRows.Segment(
+            (byte) 0,
+            seg.segmentRowCount,
+            null,
+            seg.encodingStats,
+            seg.staticTrieColIds,
+            seg.staticLayoutColIds,
+            seg.regularTrieColIds,
+            seg.regularLayoutColIds,
+            seg.liveTrieRootPos,
+            seg.liveTrieBytes);
+
+    assertThatThrownBy(() -> new TrieRows(single.metadata, single.layout, Arrays.asList(seg, seg)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("single-segment");
+
+    TrieRows twoSegments =
+        new TrieRows(single.metadata, single.layout, Arrays.asList(plain, plain));
+    byte[] encoded = encode(twoSegments);
+    encoded[segmentFlagsOffset(twoSegments)] |= TrieRows.SEGMENT_FLAG_HAS_ROW_ORDER;
+    assertThatThrownBy(() -> decode(encoded))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("single-segment");
+  }
+
+  /**
+   * Multi-partition Top-K segment over {@code (pk int PRIMARY KEY, title text, embedding
+   * vector<float, dims>)}, whose rows are emitted in {@code pksInScoreOrder}.
+   */
+  private static TrieRows annTopKRows(int dims, int[] pksInScoreOrder) {
+    RawType intType = RawType.PRIMITIVES.get(ProtocolConstants.DataType.INT);
+    TrieLayoutDescriptor layout =
+        new TrieLayoutDescriptor(
+            TrieLayoutDescriptor.LAYOUT_VERSION_1,
+            TrieLayoutDescriptor.PARTITIONER_MURMUR3,
+            Collections.singletonList(intType),
+            Collections.emptyList(),
+            Arrays.asList(
+                new TrieLayoutDescriptor.ProjectionSlot(
+                    TrieLayoutDescriptor.SOURCE_PK_COMP,
+                    0,
+                    TrieLayoutDescriptor.COMPLEX_NONE,
+                    null),
+                new TrieLayoutDescriptor.ProjectionSlot(
+                    TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE,
+                    0,
+                    TrieLayoutDescriptor.COMPLEX_NONE,
+                    null),
+                new TrieLayoutDescriptor.ProjectionSlot(
+                    TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE,
+                    1,
+                    TrieLayoutDescriptor.COMPLEX_NONE,
+                    null)));
+
+    List<byte[]> keysInTrieOrder = new ArrayList<>();
+    List<OnDiskTrieImmediateWriter.Entry> live = new ArrayList<>();
+    for (int pk : pksInScoreOrder) {
+      byte[] dk =
+          ByteComparableCodec.encodeMurmur3DecoratedKey(ByteBuffer.allocate(4).putInt(0, pk));
+      keysInTrieOrder.add(dk);
+      byte[] rowKey = concat(dk, new byte[] {(byte) ByteComparableCodec.TERMINATOR});
+      live.add(new OnDiskTrieImmediateWriter.Entry(dk, new byte[] {6}));
+      live.add(new OnDiskTrieImmediateWriter.Entry(rowKey, new byte[] {8}));
+      live.add(
+          new OnDiskTrieImmediateWriter.Entry(
+              concat(rowKey, ByteComparableCodec.encodeUnsignedVarInt(0)),
+              cellPayload(("title-" + pk).getBytes(StandardCharsets.UTF_8))));
+      live.add(
+          new OnDiskTrieImmediateWriter.Entry(
+              concat(rowKey, ByteComparableCodec.encodeUnsignedVarInt(1)),
+              cellPayload(vectorBytes(dims, pk))));
+    }
+    live.sort((a, b) -> compareUnsigned(a.key, b.key));
+    keysInTrieOrder.sort(TrieProtocolCodecAndCursorTest::compareUnsigned);
+    byte[] trieBytes = OnDiskTrieImmediateWriter.writeDeletionAware(live, Collections.emptyList());
+
+    int[] rowOrder = new int[pksInScoreOrder.length];
+    for (int i = 0; i < pksInScoreOrder.length; i++) {
+      byte[] dk =
+          ByteComparableCodec.encodeMurmur3DecoratedKey(
+              ByteBuffer.allocate(4).putInt(0, pksInScoreOrder[i]));
+      for (int j = 0; j < keysInTrieOrder.size(); j++) {
+        if (Arrays.equals(keysInTrieOrder.get(j), dk)) {
+          rowOrder[i] = j;
+        }
+      }
+    }
+
+    TrieRows.Segment seg =
+        new TrieRows.Segment(
+            TrieRows.SEGMENT_FLAG_HAS_ROW_ORDER,
+            pksInScoreOrder.length,
+            null,
+            VIntCoding.EncodingStats.NO_STATS,
+            new int[0],
+            new int[0],
+            new int[] {0, 1},
+            new int[] {0, 1},
+            trieBytes.length,
+            trieBytes,
+            rowOrder);
+    return new TrieRows(annTopKMetadata(dims), layout, Collections.singletonList(seg));
+  }
+
+  private static RowsMetadata annTopKMetadata(int dims) {
+    return new RowsMetadata(
+        Arrays.asList(
+            new ColumnSpec(
+                "ks", "t", "pk", 0, RawType.PRIMITIVES.get(ProtocolConstants.DataType.INT)),
+            new ColumnSpec(
+                "ks", "t", "title", 1, RawType.PRIMITIVES.get(ProtocolConstants.DataType.VARCHAR)),
+            new ColumnSpec(
+                "ks",
+                "t",
+                "embedding",
+                2,
+                new RawType.RawCustom(
+                    "org.apache.cassandra.db.marshal.VectorType("
+                        + "org.apache.cassandra.db.marshal.FloatType,"
+                        + dims
+                        + ")"))),
+        null,
+        null,
+        null);
+  }
+
+  private static ColumnDefinitions annTopKDefinitions(int dims) {
+    List<ColumnDefinition> defs = new ArrayList<>();
+    for (ColumnSpec spec : annTopKMetadata(dims).columnSpecs) {
+      defs.add(new DefaultColumnDefinition(spec, null));
+    }
+    return DefaultColumnDefinitions.valueOf(defs);
+  }
+
+  private static byte[] vectorBytes(int dims, int pk) {
+    ByteBuffer bb = ByteBuffer.allocate(dims * 4);
+    for (int i = 0; i < dims; i++) {
+      bb.putFloat(pk * 10_000f + i);
+    }
+    return bb.array();
+  }
+
+  private static int segmentFlagsOffset(TrieRows rows) {
+    return rows.metadata.encodedSize(false, ProtocolConstants.Version.V5)
+        + rows.layout.encodedSize(ProtocolConstants.Version.V5)
+        + VIntCoding.computeUnsignedVIntSize(rows.segments.size());
+  }
+
+  private static byte[] encode(TrieRows rows) {
+    ByteBufPrimitiveCodec prim = new ByteBufPrimitiveCodec(UnpooledByteBufAllocator.DEFAULT);
+    TrieRows.SubCodec codec = new TrieRows.SubCodec(ProtocolConstants.Version.V5);
+    int size = codec.encodedSize(rows);
+    ByteBuf buf = prim.allocate(size);
+    try {
+      codec.encode(buf, rows, prim);
+      assertThat(buf.readableBytes()).isEqualTo(size);
+      byte[] out = new byte[size];
+      buf.readBytes(out);
+      return out;
+    } finally {
+      buf.release();
+    }
+  }
+
+  private static TrieRows decode(byte[] bytes) {
+    ByteBufPrimitiveCodec prim = new ByteBufPrimitiveCodec(UnpooledByteBufAllocator.DEFAULT);
+    ByteBuf buf = UnpooledByteBufAllocator.DEFAULT.buffer(bytes.length).writeBytes(bytes);
+    try {
+      TrieRows decoded =
+          (TrieRows) new TrieRows.SubCodec(ProtocolConstants.Version.V5).decode(buf, prim);
+      assertThat(buf.readableBytes()).isZero();
+      return decoded;
+    } finally {
+      buf.release();
+    }
+  }
+
+  private static TrieRows roundTrip(TrieRows rows) {
+    return decode(encode(rows));
+  }
+
+  private static int compareUnsigned(byte[] a, byte[] b) {
+    int n = Math.min(a.length, b.length);
+    for (int i = 0; i < n; i++) {
+      int c = (a[i] & 0xFF) - (b[i] & 0xFF);
+      if (c != 0) {
+        return c;
+      }
+    }
+    return a.length - b.length;
   }
 
   private static byte[] cellPayload(byte[] value) {

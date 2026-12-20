@@ -686,6 +686,13 @@ public class CqlRequestHandler implements Throttled {
               .whenComplete((v, error) -> setFinalResult(setKeyspace, responseFrame, true, this));
         } else if (responseMessage instanceof Result) {
           LOG.trace("[{}] Got result, completing", logPrefix);
+          if (responseMessage instanceof TrieRows
+              && ((TrieRows) responseMessage).hasRowOrder()
+              && channel.getTrieFormatVersion() < 2) {
+            throw new IllegalStateException(
+                "TRIE_ROWS row order received on a connection that negotiated TRIE_FORMAT="
+                    + channel.getTrieFormatVersion());
+          }
           setFinalResult((Result) responseMessage, responseFrame, true, this);
         } else if (responseMessage instanceof Error) {
           LOG.trace("[{}] Got error response, processing", logPrefix);

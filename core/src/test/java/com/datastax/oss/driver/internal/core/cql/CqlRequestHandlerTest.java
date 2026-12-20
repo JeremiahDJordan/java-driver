@@ -38,14 +38,24 @@ import com.datastax.oss.driver.api.core.cql.Row;
 import com.datastax.oss.driver.api.core.cql.Statement;
 import com.datastax.oss.driver.api.core.metadata.Node;
 import com.datastax.oss.driver.internal.core.session.RepreparePayload;
+import com.datastax.oss.driver.internal.core.trie.ByteComparableCodec;
+import com.datastax.oss.driver.internal.core.trie.OnDiskTrieImmediateWriter;
+import com.datastax.oss.driver.internal.core.trie.TrieLayoutDescriptor;
+import com.datastax.oss.driver.internal.core.trie.TrieRows;
+import com.datastax.oss.driver.internal.core.trie.VIntCoding;
 import com.datastax.oss.driver.internal.core.util.concurrent.CapturingTimer.CapturedTimeout;
+import com.datastax.oss.protocol.internal.ProtocolConstants;
 import com.datastax.oss.protocol.internal.request.Prepare;
 import com.datastax.oss.protocol.internal.response.error.Unprepared;
+import com.datastax.oss.protocol.internal.response.result.ColumnSpec;
 import com.datastax.oss.protocol.internal.response.result.Prepared;
+import com.datastax.oss.protocol.internal.response.result.RawType;
+import com.datastax.oss.protocol.internal.response.result.RowsMetadata;
 import com.datastax.oss.protocol.internal.response.result.SetKeyspace;
 import com.datastax.oss.protocol.internal.util.Bytes;
 import java.nio.ByteBuffer;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
@@ -249,5 +259,105 @@ public class CqlRequestHandlerTest extends CqlRequestHandlerTestBase {
       // Should now re-prepare, re-execute and succeed.
       assertThatStage(resultSetFuture).isSuccess();
     }
+  }
+
+  @Test
+  public void should_fail_trie_rows_with_row_order_on_trie_format_1_connection() {
+    try (RequestHandlerTestHarness harness =
+        RequestHandlerTestHarness.builder()
+            .withResponse(node1, defaultFrameOf(trieRowsWithRowOrder()))
+            .build()) {
+      when(harness.getChannel(node1).getTrieFormatVersion()).thenReturn(1);
+
+      CompletionStage<AsyncResultSet> resultSetFuture =
+          new CqlRequestHandler(
+                  UNDEFINED_IDEMPOTENCE_STATEMENT,
+                  harness.getSession(),
+                  harness.getContext(),
+                  "test")
+              .handle();
+
+      assertThatStage(resultSetFuture)
+          .isFailed(
+              error ->
+                  assertThat(error)
+                      .isInstanceOf(IllegalStateException.class)
+                      .hasMessageContaining("TRIE_FORMAT=1"));
+    }
+  }
+
+  @Test
+  public void should_emit_trie_rows_in_row_order_on_trie_format_2_connection() {
+    try (RequestHandlerTestHarness harness =
+        RequestHandlerTestHarness.builder()
+            .withResponse(node1, defaultFrameOf(trieRowsWithRowOrder()))
+            .build()) {
+      when(harness.getChannel(node1).getTrieFormatVersion()).thenReturn(2);
+
+      CompletionStage<AsyncResultSet> resultSetFuture =
+          new CqlRequestHandler(
+                  UNDEFINED_IDEMPOTENCE_STATEMENT,
+                  harness.getSession(),
+                  harness.getContext(),
+                  "test")
+              .handle();
+
+      assertThatStage(resultSetFuture)
+          .isSuccess(
+              resultSet -> {
+                List<Integer> cks = new ArrayList<>();
+                for (Row row : resultSet.currentPage()) {
+                  cks.add(row.getBytesUnsafe("ck").getInt(0));
+                }
+                assertThat(cks).containsExactly(2, 0, 1);
+              });
+    }
+  }
+
+  // Single partition with clustering rows ck = 0, 1, 2, emitted as 2, 0, 1.
+  private static TrieRows trieRowsWithRowOrder() {
+    RawType intType = RawType.PRIMITIVES.get(ProtocolConstants.DataType.INT);
+    TrieLayoutDescriptor layout =
+        new TrieLayoutDescriptor(
+            TrieLayoutDescriptor.LAYOUT_VERSION_1,
+            TrieLayoutDescriptor.PARTITIONER_MURMUR3,
+            Collections.singletonList(intType),
+            Collections.singletonList(new TrieLayoutDescriptor.ClusteringComponent(intType, false)),
+            Collections.singletonList(
+                new TrieLayoutDescriptor.ProjectionSlot(
+                    TrieLayoutDescriptor.SOURCE_CK_COMP,
+                    0,
+                    TrieLayoutDescriptor.COMPLEX_NONE,
+                    null)));
+    List<OnDiskTrieImmediateWriter.Entry> live = new ArrayList<>();
+    live.add(new OnDiskTrieImmediateWriter.Entry(new byte[0], new byte[] {6}));
+    for (int ck = 0; ck < 3; ck++) {
+      byte[] ckKey =
+          ByteComparableCodec.encodeClustering(
+              layout.clusteringComponents,
+              Collections.singletonList(ByteBuffer.allocate(4).putInt(0, ck)));
+      live.add(new OnDiskTrieImmediateWriter.Entry(ckKey, new byte[] {8}));
+    }
+    byte[] trieBytes = OnDiskTrieImmediateWriter.writeDeletionAware(live, Collections.emptyList());
+    TrieRows.Segment segment =
+        new TrieRows.Segment(
+            (byte) (TrieRows.SEGMENT_FLAG_SINGLE_PARTITION | TrieRows.SEGMENT_FLAG_HAS_ROW_ORDER),
+            3,
+            ByteBuffer.allocate(4).putInt(0, 7),
+            VIntCoding.EncodingStats.NO_STATS,
+            new int[0],
+            new int[0],
+            new int[0],
+            new int[0],
+            trieBytes.length,
+            trieBytes,
+            new int[] {2, 0, 1});
+    RowsMetadata metadata =
+        new RowsMetadata(
+            Collections.singletonList(new ColumnSpec("ks", "table", "ck", 0, intType)),
+            null,
+            null,
+            null);
+    return new TrieRows(metadata, layout, Collections.singletonList(segment));
   }
 }

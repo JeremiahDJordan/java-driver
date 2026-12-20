@@ -52,6 +52,15 @@ public final class TrieRows extends Result {
   public static final byte SEGMENT_FLAG_REVERSED = 1 << 1;
   public static final byte SEGMENT_FLAG_HAS_STATIC_ROW = 1 << 2;
 
+  /**
+   * Requires {@code TRIE_FORMAT=2}: the segment's rows are emitted in the order given by {@link
+   * Segment#rowOrder}, an index permutation over the rows decoded in trie order. Only valid on a
+   * single-segment response.
+   */
+  public static final byte SEGMENT_FLAG_HAS_ROW_ORDER = 1 << 3;
+
+  private static final int KNOWN_SEGMENT_FLAGS = 0x0F;
+
   private static final int TYPE_LIVENESS = 4;
   private static final int TYPE_COMPLEX_MARKER = 5;
   private static final int TYPE_PARTITION_MARKER = 6;
@@ -73,6 +82,8 @@ public final class TrieRows extends Result {
     public final int[] regularLayoutColIds;
     public final long liveTrieRootPos;
     public final byte[] liveTrieBytes;
+    /** Emission order of the rows decoded in trie order, or null without {@code HAS_ROW_ORDER}. */
+    public final int[] rowOrder;
 
     public Segment(
         byte segmentFlags,
@@ -85,6 +96,44 @@ public final class TrieRows extends Result {
         int[] regularLayoutColIds,
         long liveTrieRootPos,
         byte[] liveTrieBytes) {
+      this(
+          segmentFlags,
+          segmentRowCount,
+          singlePartitionKey,
+          encodingStats,
+          staticTrieColIds,
+          staticLayoutColIds,
+          regularTrieColIds,
+          regularLayoutColIds,
+          liveTrieRootPos,
+          liveTrieBytes,
+          null);
+    }
+
+    public Segment(
+        byte segmentFlags,
+        int segmentRowCount,
+        ByteBuffer singlePartitionKey,
+        VIntCoding.EncodingStats encodingStats,
+        int[] staticTrieColIds,
+        int[] staticLayoutColIds,
+        int[] regularTrieColIds,
+        int[] regularLayoutColIds,
+        long liveTrieRootPos,
+        byte[] liveTrieBytes,
+        int[] rowOrder) {
+      if ((segmentFlags & ~KNOWN_SEGMENT_FLAGS) != 0) {
+        throw new IllegalArgumentException(
+            "Unknown TRIE_ROWS segment flags: 0x" + Integer.toHexString(segmentFlags & 0xFF));
+      }
+      if ((segmentFlags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0) {
+        if (rowOrder == null) {
+          throw new IllegalArgumentException("Missing rowOrder for HAS_ROW_ORDER segment");
+        }
+        validateRowOrder(rowOrder, segmentRowCount);
+      } else if (rowOrder != null) {
+        throw new IllegalArgumentException("rowOrder given without HAS_ROW_ORDER flag");
+      }
       this.segmentFlags = segmentFlags;
       this.segmentRowCount = segmentRowCount;
       this.singlePartitionKey = singlePartitionKey;
@@ -95,6 +144,7 @@ public final class TrieRows extends Result {
       this.regularLayoutColIds = regularLayoutColIds;
       this.liveTrieRootPos = liveTrieRootPos;
       this.liveTrieBytes = liveTrieBytes;
+      this.rowOrder = rowOrder;
     }
 
     public boolean isSinglePartition() {
@@ -108,6 +158,29 @@ public final class TrieRows extends Result {
     public boolean hasStaticRow() {
       return (segmentFlags & SEGMENT_FLAG_HAS_STATIC_ROW) != 0;
     }
+
+    public boolean hasRowOrder() {
+      return (segmentFlags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0;
+    }
+
+    private static void validateRowOrder(int[] rowOrder, int segmentRowCount) {
+      if (rowOrder.length != segmentRowCount) {
+        throw new IllegalArgumentException(
+            "rowOrder length " + rowOrder.length + " != segmentRowCount " + segmentRowCount);
+      }
+      boolean[] seen = new boolean[segmentRowCount];
+      for (int i = 0; i < rowOrder.length; i++) {
+        int idx = rowOrder[i];
+        if (idx < 0 || idx >= segmentRowCount) {
+          throw new IllegalArgumentException(
+              "Out-of-range rowOrder index " + idx + " for segmentRowCount " + segmentRowCount);
+        }
+        if (seen[idx]) {
+          throw new IllegalArgumentException("Duplicate rowOrder index " + idx);
+        }
+        seen[idx] = true;
+      }
+    }
   }
 
   public final RowsMetadata metadata;
@@ -119,6 +192,20 @@ public final class TrieRows extends Result {
     this.metadata = metadata;
     this.layout = layout;
     this.segments = Collections.unmodifiableList(new ArrayList<>(segments));
+    if (this.segments.size() != 1 && hasRowOrder()) {
+      throw new IllegalArgumentException(
+          "HAS_ROW_ORDER requires a single-segment TRIE_ROWS, got " + this.segments.size());
+    }
+  }
+
+  /** Whether any segment carries {@link #SEGMENT_FLAG_HAS_ROW_ORDER}. */
+  public boolean hasRowOrder() {
+    for (int i = 0; i < segments.size(); i++) {
+      if (segments.get(i).hasRowOrder()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public RowsMetadata getMetadata() {
@@ -202,6 +289,11 @@ public final class TrieRows extends Result {
             encoder.writeByte(seg.liveTrieBytes[b], dest);
           }
         }
+        if (seg.hasRowOrder()) {
+          for (int k = 0; k < seg.rowOrder.length; k++) {
+            VIntCoding.writeUnsignedVInt32(seg.rowOrder[k], dest, encoder);
+          }
+        }
       }
     }
 
@@ -237,6 +329,11 @@ public final class TrieRows extends Result {
         size += VIntCoding.computeUnsignedVIntSize(seg.liveTrieRootPos);
         size +=
             VIntCoding.computeUnsignedVIntSize(seg.liveTrieBytes.length) + seg.liveTrieBytes.length;
+        if (seg.hasRowOrder()) {
+          for (int k = 0; k < seg.rowOrder.length; k++) {
+            size += VIntCoding.computeUnsignedVIntSize(seg.rowOrder[k]);
+          }
+        }
       }
       return size;
     }
@@ -250,6 +347,14 @@ public final class TrieRows extends Result {
       List<Segment> segments = new ArrayList<>(Math.min(segmentCount, 64));
       for (int i = 0; i < segmentCount; i++) {
         byte flags = decoder.readByte(source);
+        if ((flags & ~KNOWN_SEGMENT_FLAGS) != 0) {
+          throw new IllegalArgumentException(
+              "Unknown TRIE_ROWS segment flags: 0x" + Integer.toHexString(flags & 0xFF));
+        }
+        if ((flags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0 && segmentCount != 1) {
+          throw new IllegalArgumentException(
+              "HAS_ROW_ORDER requires a single-segment TRIE_ROWS, got " + segmentCount);
+        }
         int rowCount = VIntCoding.readUnsignedVInt32(source, decoder);
         ByteBuffer singlePk = null;
         if ((flags & SEGMENT_FLAG_SINGLE_PARTITION) != 0) {
@@ -287,10 +392,18 @@ public final class TrieRows extends Result {
           throw new IllegalArgumentException(
               "Out-of-bounds liveTrieRootPos " + rootPos + " for length " + trieBytes.length);
         }
+        int[] rowOrder = null;
+        if ((flags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0) {
+          checkCountWithinSource(source, rowCount, "rowOrder");
+          rowOrder = new int[rowCount];
+          for (int k = 0; k < rowCount; k++) {
+            rowOrder[k] = VIntCoding.readUnsignedVInt32(source, decoder);
+          }
+        }
         segments.add(
             new Segment(
                 flags, rowCount, singlePk, stats, sTrie, sLayout, rTrie, rLayout, rootPos,
-                trieBytes));
+                trieBytes, rowOrder));
       }
       return new TrieRows(metadata, layout, segments);
     }
@@ -345,6 +458,9 @@ public final class TrieRows extends Result {
     private int segIdx = 0;
     private Segment curSeg;
     private int emittedInCurrentSegment;
+    // Rows of a HAS_ROW_ORDER segment, in trie order, emitted through curSeg.rowOrder.
+    private Row[] decodedRows;
+    private int rowOrderPos;
     private OnDiskTrieCursor cursor;
     private boolean hasPendingEntry;
     private Map<Integer, Integer> staticTrieToLayout;
@@ -393,28 +509,60 @@ public final class TrieRows extends Result {
             curSeg = null;
             continue;
           }
+          if (curSeg.rowOrder != null) {
+            decodeAllRowsOfCurrentSegment();
+          }
         }
 
-        Row next = nextRowInCurrentSegment();
-        if (next != null) {
-          emittedInCurrentSegment++;
-          if (emittedInCurrentSegment > curSeg.segmentRowCount) {
-            throw new IllegalStateException(
-                "TRIE_ROWS segment emitted more rows than declared ("
-                    + curSeg.segmentRowCount
-                    + ")");
+        if (decodedRows != null) {
+          if (rowOrderPos < decodedRows.length) {
+            return decodedRows[curSeg.rowOrder[rowOrderPos++]];
           }
-          return next;
+          decodedRows = null;
+          curSeg = null;
+          continue;
         }
-        if (emittedInCurrentSegment != curSeg.segmentRowCount) {
-          throw new IllegalStateException(
-              "TRIE_ROWS segment row count mismatch: expected "
-                  + curSeg.segmentRowCount
-                  + ", decoded "
-                  + emittedInCurrentSegment);
+
+        Row next = nextCountedRow();
+        if (next != null) {
+          return next;
         }
         curSeg = null;
       }
+    }
+
+    private void decodeAllRowsOfCurrentSegment() {
+      Row[] rows = new Row[curSeg.segmentRowCount];
+      Row next;
+      while ((next = nextCountedRow()) != null) {
+        rows[emittedInCurrentSegment - 1] = next;
+      }
+      this.decodedRows = rows;
+      this.rowOrderPos = 0;
+    }
+
+    /**
+     * Returns the next row of the current segment in trie order, or null once the segment is
+     * exhausted and its declared row count matched.
+     */
+    private Row nextCountedRow() {
+      Row next = nextRowInCurrentSegment();
+      if (next != null) {
+        emittedInCurrentSegment++;
+        if (emittedInCurrentSegment > curSeg.segmentRowCount) {
+          throw new IllegalStateException(
+              "TRIE_ROWS segment emitted more rows than declared (" + curSeg.segmentRowCount + ")");
+        }
+        return next;
+      }
+      if (emittedInCurrentSegment != curSeg.segmentRowCount) {
+        throw new IllegalStateException(
+            "TRIE_ROWS segment row count mismatch: expected "
+                + curSeg.segmentRowCount
+                + ", decoded "
+                + emittedInCurrentSegment);
+      }
+      return null;
     }
 
     private void initSegment(Segment seg) {

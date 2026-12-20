@@ -62,6 +62,7 @@ import io.netty.channel.ChannelFuture;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
 import java.util.HashMap;
@@ -686,7 +687,40 @@ public class ProtocolInitHandlerTest extends ChannelHandlerTestBase {
     assertThat(startupFrame.message).isInstanceOf(Startup.class);
     Startup startup = (Startup) startupFrame.message;
     assertThat(startup.options).containsEntry("TRIE_FORMAT", "1");
-    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isTrue();
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isEqualTo(1);
+    assertThat(connectFuture).isNotDone();
+  }
+
+  @Test
+  public void should_negotiate_trie_format_2_when_advertised_with_1() {
+    when(defaultProfile.getBoolean(DefaultDriverOption.PROTOCOL_TRIE_FORMAT_ENABLED, false))
+        .thenReturn(true);
+    when(internalDriverContext.getStartupOptions())
+        .thenReturn(Collections.singletonMap("CQL_VERSION", "3.0.0"));
+
+    channel
+        .pipeline()
+        .addLast(
+            ChannelFactory.INIT_HANDLER_NAME,
+            new ProtocolInitHandler(
+                internalDriverContext,
+                DefaultProtocolVersion.V5,
+                null,
+                END_POINT,
+                DriverChannelOptions.DEFAULT,
+                heartbeatHandler,
+                true));
+
+    ChannelFuture connectFuture = channel.connect(new InetSocketAddress("localhost", 9042));
+    Frame optionsFrame = readOutboundFrame();
+    Map<String, List<String>> supported = new HashMap<>();
+    supported.put("TRIE_FORMAT", Arrays.asList("1", "2"));
+    writeInboundFrame(optionsFrame, new Supported(supported));
+
+    Frame startupFrame = readOutboundFrame();
+    Startup startup = (Startup) startupFrame.message;
+    assertThat(startup.options).containsEntry("TRIE_FORMAT", "2");
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isEqualTo(2);
     assertThat(connectFuture).isNotDone();
   }
 
@@ -720,7 +754,7 @@ public class ProtocolInitHandlerTest extends ChannelHandlerTestBase {
     Frame startupFrame = readOutboundFrame();
     Startup startup = (Startup) startupFrame.message;
     assertThat(startup.options).doesNotContainKey("TRIE_FORMAT");
-    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isFalse();
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isZero();
     assertThat(connectFuture).isNotDone();
   }
 
@@ -752,7 +786,7 @@ public class ProtocolInitHandlerTest extends ChannelHandlerTestBase {
     Frame startupFrame = readOutboundFrame();
     Startup startup = (Startup) startupFrame.message;
     assertThat(startup.options).doesNotContainKey("TRIE_FORMAT");
-    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isFalse();
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isZero();
     writeInboundFrame(startupFrame, new Ready());
     writeInboundFrame(readOutboundFrame(), TestResponses.clusterNameResponse("someClusterName"));
     assertThat(connectFuture).isSuccess();
@@ -787,7 +821,7 @@ public class ProtocolInitHandlerTest extends ChannelHandlerTestBase {
     Frame startupFrame = readOutboundFrame();
     Startup startup = (Startup) startupFrame.message;
     assertThat(startup.options).doesNotContainKey("TRIE_FORMAT");
-    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isFalse();
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isZero();
     assertThat(connectFuture).isNotDone();
   }
 
@@ -820,7 +854,7 @@ public class ProtocolInitHandlerTest extends ChannelHandlerTestBase {
     Frame startupFrame = readOutboundFrame();
     Startup startup = (Startup) startupFrame.message;
     assertThat(startup.options).doesNotContainKey("TRIE_FORMAT");
-    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isFalse();
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isZero();
     assertThat(connectFuture).isNotDone();
   }
 }
