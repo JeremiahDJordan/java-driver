@@ -339,6 +339,10 @@ public class ChannelFactory {
                 options.eventCallback,
                 options.ownerLogPrefix);
         HeartbeatHandler heartbeatHandler = new HeartbeatHandler(defaultConfig);
+        boolean querySupported =
+            productType == null
+                || defaultConfig.getBoolean(
+                    DefaultDriverOption.PROTOCOL_TRIE_FORMAT_ENABLED, false);
         ProtocolInitHandler initHandler =
             new ProtocolInitHandler(
                 context,
@@ -347,7 +351,7 @@ public class ChannelFactory {
                 endPoint,
                 options,
                 heartbeatHandler,
-                productType == null);
+                querySupported);
 
         ChannelPipeline pipeline = channel.pipeline();
         context

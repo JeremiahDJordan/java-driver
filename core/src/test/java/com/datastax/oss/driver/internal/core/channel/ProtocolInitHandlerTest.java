@@ -55,13 +55,16 @@ import com.datastax.oss.protocol.internal.response.AuthSuccess;
 import com.datastax.oss.protocol.internal.response.Authenticate;
 import com.datastax.oss.protocol.internal.response.Error;
 import com.datastax.oss.protocol.internal.response.Ready;
+import com.datastax.oss.protocol.internal.response.Supported;
 import com.datastax.oss.protocol.internal.response.result.SetKeyspace;
 import com.datastax.oss.protocol.internal.util.Bytes;
 import io.netty.channel.ChannelFuture;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.util.Collections;
 import java.util.ConcurrentModificationException;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -648,5 +651,176 @@ public class ProtocolInitHandlerTest extends ChannelHandlerTestBase {
 
     logger.detachAppender(appender);
     logger.setLevel(levelBefore);
+  }
+
+  @Test
+  public void should_negotiate_trie_format_on_v5_when_enabled_and_advertised() {
+    when(defaultProfile.getBoolean(DefaultDriverOption.PROTOCOL_TRIE_FORMAT_ENABLED, false))
+        .thenReturn(true);
+    when(internalDriverContext.getStartupOptions())
+        .thenReturn(Collections.singletonMap("CQL_VERSION", "3.0.0"));
+
+    channel
+        .pipeline()
+        .addLast(
+            ChannelFactory.INIT_HANDLER_NAME,
+            new ProtocolInitHandler(
+                internalDriverContext,
+                DefaultProtocolVersion.V5,
+                null,
+                END_POINT,
+                DriverChannelOptions.DEFAULT,
+                heartbeatHandler,
+                true));
+
+    ChannelFuture connectFuture = channel.connect(new InetSocketAddress("localhost", 9042));
+
+    Frame optionsFrame = readOutboundFrame();
+    assertThat(optionsFrame.message).isInstanceOf(Options.class);
+    Map<String, List<String>> supported = new HashMap<>();
+    supported.put("CQL_VERSION", Collections.singletonList("3.0.0"));
+    supported.put("TRIE_FORMAT", Collections.singletonList("1"));
+    writeInboundFrame(optionsFrame, new Supported(supported));
+
+    Frame startupFrame = readOutboundFrame();
+    assertThat(startupFrame.message).isInstanceOf(Startup.class);
+    Startup startup = (Startup) startupFrame.message;
+    assertThat(startup.options).containsEntry("TRIE_FORMAT", "1");
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isTrue();
+    assertThat(connectFuture).isNotDone();
+  }
+
+  @Test
+  public void should_not_negotiate_trie_format_when_disabled() {
+    when(internalDriverContext.getStartupOptions())
+        .thenReturn(Collections.singletonMap("CQL_VERSION", "3.0.0"));
+
+    // Disabled in config even when server advertises TRIE_FORMAT=1 on V5.
+    when(defaultProfile.getBoolean(DefaultDriverOption.PROTOCOL_TRIE_FORMAT_ENABLED, false))
+        .thenReturn(false);
+    channel
+        .pipeline()
+        .addLast(
+            ChannelFactory.INIT_HANDLER_NAME,
+            new ProtocolInitHandler(
+                internalDriverContext,
+                DefaultProtocolVersion.V5,
+                null,
+                END_POINT,
+                DriverChannelOptions.DEFAULT,
+                heartbeatHandler,
+                true));
+
+    ChannelFuture connectFuture = channel.connect(new InetSocketAddress("localhost", 9042));
+    Frame optionsFrame = readOutboundFrame();
+    Map<String, List<String>> supported = new HashMap<>();
+    supported.put("TRIE_FORMAT", Collections.singletonList("1"));
+    writeInboundFrame(optionsFrame, new Supported(supported));
+
+    Frame startupFrame = readOutboundFrame();
+    Startup startup = (Startup) startupFrame.message;
+    assertThat(startup.options).doesNotContainKey("TRIE_FORMAT");
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isFalse();
+    assertThat(connectFuture).isNotDone();
+  }
+
+  @Test
+  public void should_not_negotiate_trie_format_on_v4_even_when_enabled() {
+    when(internalDriverContext.getStartupOptions())
+        .thenReturn(Collections.singletonMap("CQL_VERSION", "3.0.0"));
+    when(defaultProfile.getBoolean(DefaultDriverOption.PROTOCOL_TRIE_FORMAT_ENABLED, false))
+        .thenReturn(true);
+    channel
+        .pipeline()
+        .addLast(
+            ChannelFactory.INIT_HANDLER_NAME,
+            new ProtocolInitHandler(
+                internalDriverContext,
+                DefaultProtocolVersion.V4,
+                null,
+                END_POINT,
+                DriverChannelOptions.DEFAULT,
+                heartbeatHandler,
+                true));
+
+    ChannelFuture connectFuture = channel.connect(new InetSocketAddress("localhost", 9042));
+    Frame optionsFrame = readOutboundFrame();
+    Map<String, List<String>> supported = new HashMap<>();
+    supported.put("TRIE_FORMAT", Collections.singletonList("1"));
+    writeInboundFrame(optionsFrame, new Supported(supported));
+
+    Frame startupFrame = readOutboundFrame();
+    Startup startup = (Startup) startupFrame.message;
+    assertThat(startup.options).doesNotContainKey("TRIE_FORMAT");
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isFalse();
+    writeInboundFrame(startupFrame, new Ready());
+    writeInboundFrame(readOutboundFrame(), TestResponses.clusterNameResponse("someClusterName"));
+    assertThat(connectFuture).isSuccess();
+  }
+
+  @Test
+  public void should_not_negotiate_trie_format_on_v6_even_when_enabled() {
+    when(internalDriverContext.getStartupOptions())
+        .thenReturn(Collections.singletonMap("CQL_VERSION", "3.0.0"));
+    when(defaultProfile.getBoolean(DefaultDriverOption.PROTOCOL_TRIE_FORMAT_ENABLED, false))
+        .thenReturn(true);
+
+    channel
+        .pipeline()
+        .addLast(
+            ChannelFactory.INIT_HANDLER_NAME,
+            new ProtocolInitHandler(
+                internalDriverContext,
+                DefaultProtocolVersion.V6,
+                null,
+                END_POINT,
+                DriverChannelOptions.DEFAULT,
+                heartbeatHandler,
+                true));
+
+    ChannelFuture connectFuture = channel.connect(new InetSocketAddress("localhost", 9042));
+    Frame optionsFrame = readOutboundFrame();
+    Map<String, List<String>> supported = new HashMap<>();
+    supported.put("TRIE_FORMAT", Collections.singletonList("1"));
+    writeInboundFrame(optionsFrame, new Supported(supported));
+
+    Frame startupFrame = readOutboundFrame();
+    Startup startup = (Startup) startupFrame.message;
+    assertThat(startup.options).doesNotContainKey("TRIE_FORMAT");
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isFalse();
+    assertThat(connectFuture).isNotDone();
+  }
+
+  @Test
+  public void should_not_negotiate_trie_format_on_v5_when_server_does_not_advertise_it() {
+    when(internalDriverContext.getStartupOptions())
+        .thenReturn(Collections.singletonMap("CQL_VERSION", "3.0.0"));
+    when(defaultProfile.getBoolean(DefaultDriverOption.PROTOCOL_TRIE_FORMAT_ENABLED, false))
+        .thenReturn(true);
+
+    channel
+        .pipeline()
+        .addLast(
+            ChannelFactory.INIT_HANDLER_NAME,
+            new ProtocolInitHandler(
+                internalDriverContext,
+                DefaultProtocolVersion.V5,
+                null,
+                END_POINT,
+                DriverChannelOptions.DEFAULT,
+                heartbeatHandler,
+                true));
+
+    ChannelFuture connectFuture = channel.connect(new InetSocketAddress("localhost", 9042));
+    Frame optionsFrame = readOutboundFrame();
+    Map<String, List<String>> supported = new HashMap<>();
+    supported.put("CQL_VERSION", Collections.singletonList("3.0.0"));
+    writeInboundFrame(optionsFrame, new Supported(supported));
+
+    Frame startupFrame = readOutboundFrame();
+    Startup startup = (Startup) startupFrame.message;
+    assertThat(startup.options).doesNotContainKey("TRIE_FORMAT");
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isFalse();
+    assertThat(connectFuture).isNotDone();
   }
 }

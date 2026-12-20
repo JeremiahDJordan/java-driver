@@ -90,6 +90,7 @@ import com.datastax.oss.driver.internal.core.ssl.SslHandlerFactory;
 import com.datastax.oss.driver.internal.core.tracker.MultiplexingRequestTracker;
 import com.datastax.oss.driver.internal.core.tracker.NoopRequestTracker;
 import com.datastax.oss.driver.internal.core.tracker.RequestLogFormatter;
+import com.datastax.oss.driver.internal.core.trie.TrieProtocolV5ClientCodecs;
 import com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecRegistry;
 import com.datastax.oss.driver.internal.core.util.DefaultDependencyChecker;
 import com.datastax.oss.driver.internal.core.util.Reflection;
@@ -449,12 +450,16 @@ public class DefaultDriverContext implements InternalDriverContext {
   }
 
   protected FrameCodec<ByteBuf> buildFrameCodec() {
+    boolean trieFormatEnabled =
+        getConfig()
+            .getDefaultProfile()
+            .getBoolean(DefaultDriverOption.PROTOCOL_TRIE_FORMAT_ENABLED, false);
     return new FrameCodec<>(
         getPrimitiveCodec(),
         getCompressor(),
         new ProtocolV3ClientCodecs(),
         new ProtocolV4ClientCodecsForDse(),
-        new ProtocolV5ClientCodecs(),
+        trieFormatEnabled ? new TrieProtocolV5ClientCodecs() : new ProtocolV5ClientCodecs(),
         new ProtocolV6ClientCodecs(),
         new DseProtocolV1ClientCodecs(),
         new DseProtocolV2ClientCodecs());

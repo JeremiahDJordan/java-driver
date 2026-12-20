@@ -55,7 +55,9 @@ import com.datastax.oss.protocol.internal.response.result.SetKeyspace;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPipeline;
 import java.nio.ByteBuffer;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import net.jcip.annotations.NotThreadSafe;
 import org.slf4j.Logger;
@@ -175,7 +177,7 @@ class ProtocolInitHandler extends ConnectInitHandler {
         case OPTIONS:
           return request = Options.INSTANCE;
         case STARTUP:
-          return request = new Startup(context.getStartupOptions());
+          return request = new Startup(buildStartupOptions());
         case GET_CLUSTER_NAME:
           return request = CLUSTER_NAME_QUERY;
         case SET_KEYSPACE:
@@ -187,6 +189,27 @@ class ProtocolInitHandler extends ConnectInitHandler {
         default:
           throw new AssertionError("unhandled step: " + step);
       }
+    }
+
+    private Map<String, String> buildStartupOptions() {
+      Map<String, String> base = context.getStartupOptions();
+      boolean enabled =
+          context
+              .getConfig()
+              .getDefaultProfile()
+              .getBoolean(DefaultDriverOption.PROTOCOL_TRIE_FORMAT_ENABLED, false);
+      if (enabled && initialProtocolVersion.getCode() == ProtocolConstants.Version.V5) {
+        Map<String, List<String>> supported = channel.attr(DriverChannel.OPTIONS_KEY).get();
+        List<String> trieVersions = supported == null ? null : supported.get("TRIE_FORMAT");
+        if (trieVersions != null && trieVersions.contains("1")) {
+          Map<String, String> copy = new HashMap<>(base);
+          copy.put("TRIE_FORMAT", "1");
+          channel.attr(DriverChannel.TRIE_FORMAT_KEY).set(Boolean.TRUE);
+          return copy;
+        }
+      }
+      channel.attr(DriverChannel.TRIE_FORMAT_KEY).set(Boolean.FALSE);
+      return base;
     }
 
     @Override

@@ -30,6 +30,7 @@ import com.datastax.oss.driver.api.core.metadata.token.Token;
 import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
 import com.datastax.oss.driver.internal.core.data.ValuesHelper;
 import com.datastax.oss.driver.internal.core.session.RepreparePayload;
+import com.datastax.oss.driver.internal.core.trie.TrieWriteTemplate;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import java.nio.ByteBuffer;
 import java.time.Duration;
@@ -45,6 +46,7 @@ public class DefaultPreparedStatement implements PreparedStatement {
   private final ColumnDefinitions variableDefinitions;
   private final List<Integer> partitionKeyIndices;
   private volatile ResultMetadata resultMetadata;
+  private volatile TrieWriteTemplate trieWriteTemplate;
   private final CodecRegistry codecRegistry;
   private final ProtocolVersion protocolVersion;
   private final String executionProfileNameForBoundStatements;
@@ -138,6 +140,14 @@ public class DefaultPreparedStatement implements PreparedStatement {
   @Override
   public ByteBuffer getResultMetadataId() {
     return resultMetadata.resultMetadataId;
+  }
+
+  public TrieWriteTemplate getTrieWriteTemplate() {
+    return trieWriteTemplate;
+  }
+
+  public void setTrieWriteTemplate(TrieWriteTemplate trieWriteTemplate) {
+    this.trieWriteTemplate = trieWriteTemplate;
   }
 
   @NonNull

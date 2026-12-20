@@ -27,7 +27,11 @@ import com.datastax.oss.driver.api.core.config.DefaultDriverOption;
 import com.datastax.oss.driver.api.core.config.DriverExecutionProfile;
 import com.datastax.oss.driver.api.core.connection.FrameTooLongException;
 import com.datastax.oss.driver.api.core.cql.AsyncResultSet;
+import com.datastax.oss.driver.api.core.cql.BatchStatement;
+import com.datastax.oss.driver.api.core.cql.BatchableStatement;
+import com.datastax.oss.driver.api.core.cql.BoundStatement;
 import com.datastax.oss.driver.api.core.cql.ExecutionInfo;
+import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.datastax.oss.driver.api.core.cql.Statement;
 import com.datastax.oss.driver.api.core.metadata.Node;
 import com.datastax.oss.driver.api.core.metrics.DefaultNodeMetric;
@@ -58,6 +62,9 @@ import com.datastax.oss.driver.internal.core.session.DefaultSession;
 import com.datastax.oss.driver.internal.core.session.RepreparePayload;
 import com.datastax.oss.driver.internal.core.tracker.NoopRequestTracker;
 import com.datastax.oss.driver.internal.core.tracker.RequestLogger;
+import com.datastax.oss.driver.internal.core.trie.TriePrepared;
+import com.datastax.oss.driver.internal.core.trie.TrieRows;
+import com.datastax.oss.driver.internal.core.trie.TrieWriteTemplate;
 import com.datastax.oss.driver.internal.core.util.Loggers;
 import com.datastax.oss.driver.internal.core.util.collection.SimpleQueryPlan;
 import com.datastax.oss.driver.shaded.guava.common.base.Joiner;
@@ -68,6 +75,7 @@ import com.datastax.oss.protocol.internal.request.Prepare;
 import com.datastax.oss.protocol.internal.response.Error;
 import com.datastax.oss.protocol.internal.response.Result;
 import com.datastax.oss.protocol.internal.response.error.Unprepared;
+import com.datastax.oss.protocol.internal.response.result.Prepared;
 import com.datastax.oss.protocol.internal.response.result.Rows;
 import com.datastax.oss.protocol.internal.response.result.SchemaChange;
 import com.datastax.oss.protocol.internal.response.result.SetKeyspace;
@@ -301,7 +309,7 @@ public class CqlRequestHandler implements Throttled {
               retryCount,
               scheduleNextExecution,
               logPrefixJoiner.join(this.sessionName, nodeRequestId, currentExecutionIndex));
-      Message message = Conversions.toMessage(statement, executionProfile, context);
+      Message message = Conversions.toMessage(statement, executionProfile, context, channel);
       channel
           .write(message, statement.isTracing(), statement.getCustomPayload(), nodeResponseCallback)
           .addListener(nodeResponseCallback);
@@ -427,8 +435,14 @@ public class CqlRequestHandler implements Throttled {
       Result resultMessage,
       Frame responseFrame,
       boolean schemaInAgreement) {
-    ByteBuffer pagingState =
-        (resultMessage instanceof Rows) ? ((Rows) resultMessage).getMetadata().pagingState : null;
+    ByteBuffer pagingState;
+    if (resultMessage instanceof Rows) {
+      pagingState = ((Rows) resultMessage).getMetadata().pagingState;
+    } else if (resultMessage instanceof TrieRows) {
+      pagingState = ((TrieRows) resultMessage).getMetadata().pagingState;
+    } else {
+      pagingState = null;
+    }
     return new DefaultExecutionInfo(
         callback.statement,
         callback.node,
@@ -762,6 +776,30 @@ public class CqlRequestHandler implements Throttled {
                                   Bytes.toHexString(repreparedId)));
                       trackNodeError(node, illegalStateException, NANOTIME_NOT_MEASURED_YET);
                       setFinalError(statement, illegalStateException, node, execution);
+                      return null;
+                    }
+                    // Refresh (or clear) the cached TrieWriteTemplate only for the reprepared ID.
+                    Prepared preparedResp = reprepareHandler.getPreparedResponse();
+                    TrieWriteTemplate refreshedTemplate =
+                        (preparedResp instanceof TriePrepared)
+                            ? ((TriePrepared) preparedResp).trieWriteTemplate
+                            : null;
+                    if (statement instanceof BoundStatement) {
+                      PreparedStatement ps = ((BoundStatement) statement).getPreparedStatement();
+                      if (ps instanceof DefaultPreparedStatement
+                          && idToReprepare.equals(ps.getId())) {
+                        ((DefaultPreparedStatement) ps).setTrieWriteTemplate(refreshedTemplate);
+                      }
+                    } else if (statement instanceof BatchStatement) {
+                      for (BatchableStatement<?> child : (BatchStatement) statement) {
+                        if (child instanceof BoundStatement) {
+                          PreparedStatement ps = ((BoundStatement) child).getPreparedStatement();
+                          if (ps instanceof DefaultPreparedStatement
+                              && idToReprepare.equals(ps.getId())) {
+                            ((DefaultPreparedStatement) ps).setTrieWriteTemplate(refreshedTemplate);
+                          }
+                        }
+                      }
                     }
                     LOG.trace("[{}] Reprepare sucessful, retrying", logPrefix);
                     sendRequest(statement, node, queryPlan, execution, retryCount, false);

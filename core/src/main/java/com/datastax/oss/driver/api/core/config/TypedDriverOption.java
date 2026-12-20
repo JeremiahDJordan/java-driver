@@ -388,6 +388,10 @@ public class TypedDriverOption<ValueT> {
   /** The maximum length, in bytes, of the frames supported by the driver. */
   public static final TypedDriverOption<Long> PROTOCOL_MAX_FRAME_LENGTH =
       new TypedDriverOption<>(DefaultDriverOption.PROTOCOL_MAX_FRAME_LENGTH, GenericType.LONG);
+  /** Whether to negotiate CEP-57 {@code TRIE_FORMAT=1} on protocol v5+ connections. */
+  public static final TypedDriverOption<Boolean> PROTOCOL_TRIE_FORMAT_ENABLED =
+      new TypedDriverOption<>(
+          DefaultDriverOption.PROTOCOL_TRIE_FORMAT_ENABLED, GenericType.BOOLEAN);
   /**
    * Whether a warning is logged when a request (such as a CQL `USE ...`) changes the active
    * keyspace.

@@ -435,6 +435,13 @@ public enum DefaultDriverOption implements DriverOption {
    * <p>Value-type: long
    */
   PROTOCOL_MAX_FRAME_LENGTH("advanced.protocol.max-frame-length"),
+  /**
+   * Whether to negotiate the CEP-57 {@code TRIE_FORMAT=1} native protocol extension on protocol V5+
+   * connections.
+   *
+   * <p>Value-type: boolean
+   */
+  PROTOCOL_TRIE_FORMAT_ENABLED("advanced.protocol.trie-format.enabled"),
 
   /**
    * Whether a warning is logged when a request (such as a CQL `USE ...`) changes the active

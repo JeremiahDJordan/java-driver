@@ -104,6 +104,12 @@ public class AdminRequestHandler<ResultT> implements ResponseCallback {
   // This is only ever accessed on the channel's event loop, so it doesn't need to be volatile
   private ScheduledFuture<?> timeoutFuture;
 
+  private volatile Prepared preparedResponse;
+
+  public Prepared getPreparedResponse() {
+    return preparedResponse;
+  }
+
   protected AdminRequestHandler(
       DriverChannel channel,
       boolean shouldPreAcquireId,
@@ -187,6 +193,7 @@ public class AdminRequestHandler<ResultT> implements ResponseCallback {
       setFinalResult(result);
     } else if (expectedResponseType == Prepared.class) {
       Prepared prepared = (Prepared) message;
+      this.preparedResponse = prepared;
       @SuppressWarnings("unchecked")
       ResultT result = (ResultT) ByteBuffer.wrap(prepared.preparedQueryId);
       setFinalResult(result);

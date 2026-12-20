@@ -52,6 +52,7 @@ public class DriverChannel {
   static final AttributeKey<String> CLUSTER_NAME_KEY = AttributeKey.valueOf("cluster_name");
   static final AttributeKey<Map<String, List<String>>> OPTIONS_KEY =
       AttributeKey.valueOf("options");
+  static final AttributeKey<Boolean> TRIE_FORMAT_KEY = AttributeKey.valueOf("trie_format");
 
   @SuppressWarnings("RedundantStringConstructorCall")
   static final Object GRACEFUL_CLOSE_MESSAGE = new String("GRACEFUL_CLOSE_MESSAGE");
@@ -134,6 +135,10 @@ public class DriverChannel {
 
   public Map<String, List<String>> getOptions() {
     return channel.attr(OPTIONS_KEY).get();
+  }
+
+  public boolean isTrieFormatEnabled() {
+    return Boolean.TRUE.equals(channel.attr(TRIE_FORMAT_KEY).get());
   }
 
   /**
