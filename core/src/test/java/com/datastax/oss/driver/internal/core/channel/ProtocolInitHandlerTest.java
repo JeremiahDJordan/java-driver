@@ -687,12 +687,12 @@ public class ProtocolInitHandlerTest extends ChannelHandlerTestBase {
     assertThat(startupFrame.message).isInstanceOf(Startup.class);
     Startup startup = (Startup) startupFrame.message;
     assertThat(startup.options).containsEntry("TRIE_FORMAT", "1");
-    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isEqualTo(1);
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isTrue();
     assertThat(connectFuture).isNotDone();
   }
 
   @Test
-  public void should_negotiate_trie_format_2_when_advertised_with_1() {
+  public void should_not_negotiate_trie_format_when_server_advertises_only_other_versions() {
     when(defaultProfile.getBoolean(DefaultDriverOption.PROTOCOL_TRIE_FORMAT_ENABLED, false))
         .thenReturn(true);
     when(internalDriverContext.getStartupOptions())
@@ -714,13 +714,13 @@ public class ProtocolInitHandlerTest extends ChannelHandlerTestBase {
     ChannelFuture connectFuture = channel.connect(new InetSocketAddress("localhost", 9042));
     Frame optionsFrame = readOutboundFrame();
     Map<String, List<String>> supported = new HashMap<>();
-    supported.put("TRIE_FORMAT", Arrays.asList("1", "2"));
+    supported.put("TRIE_FORMAT", Arrays.asList("2", "3"));
     writeInboundFrame(optionsFrame, new Supported(supported));
 
     Frame startupFrame = readOutboundFrame();
     Startup startup = (Startup) startupFrame.message;
-    assertThat(startup.options).containsEntry("TRIE_FORMAT", "2");
-    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isEqualTo(2);
+    assertThat(startup.options).doesNotContainKey("TRIE_FORMAT");
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isFalse();
     assertThat(connectFuture).isNotDone();
   }
 
@@ -754,7 +754,7 @@ public class ProtocolInitHandlerTest extends ChannelHandlerTestBase {
     Frame startupFrame = readOutboundFrame();
     Startup startup = (Startup) startupFrame.message;
     assertThat(startup.options).doesNotContainKey("TRIE_FORMAT");
-    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isZero();
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isFalse();
     assertThat(connectFuture).isNotDone();
   }
 
@@ -786,7 +786,7 @@ public class ProtocolInitHandlerTest extends ChannelHandlerTestBase {
     Frame startupFrame = readOutboundFrame();
     Startup startup = (Startup) startupFrame.message;
     assertThat(startup.options).doesNotContainKey("TRIE_FORMAT");
-    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isZero();
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isFalse();
     writeInboundFrame(startupFrame, new Ready());
     writeInboundFrame(readOutboundFrame(), TestResponses.clusterNameResponse("someClusterName"));
     assertThat(connectFuture).isSuccess();
@@ -821,7 +821,7 @@ public class ProtocolInitHandlerTest extends ChannelHandlerTestBase {
     Frame startupFrame = readOutboundFrame();
     Startup startup = (Startup) startupFrame.message;
     assertThat(startup.options).doesNotContainKey("TRIE_FORMAT");
-    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isZero();
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isFalse();
     assertThat(connectFuture).isNotDone();
   }
 
@@ -854,7 +854,7 @@ public class ProtocolInitHandlerTest extends ChannelHandlerTestBase {
     Frame startupFrame = readOutboundFrame();
     Startup startup = (Startup) startupFrame.message;
     assertThat(startup.options).doesNotContainKey("TRIE_FORMAT");
-    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isZero();
+    assertThat(channel.attr(DriverChannel.TRIE_FORMAT_KEY).get()).isFalse();
     assertThat(connectFuture).isNotDone();
   }
 }

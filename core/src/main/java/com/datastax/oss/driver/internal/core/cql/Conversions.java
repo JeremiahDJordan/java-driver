@@ -68,9 +68,7 @@ import com.datastax.oss.driver.internal.core.ProtocolVersionRegistry;
 import com.datastax.oss.driver.internal.core.channel.DriverChannel;
 import com.datastax.oss.driver.internal.core.context.InternalDriverContext;
 import com.datastax.oss.driver.internal.core.data.ValuesHelper;
-import com.datastax.oss.driver.internal.core.trie.TrieMutation;
-import com.datastax.oss.driver.internal.core.trie.TrieMutationEncoder;
-import com.datastax.oss.driver.internal.core.trie.TriePrepared;
+import com.datastax.oss.driver.internal.core.trie.TrieLayoutDescriptor;
 import com.datastax.oss.driver.internal.core.trie.TrieRows;
 import com.datastax.oss.driver.shaded.guava.common.annotations.VisibleForTesting;
 import com.datastax.oss.driver.shaded.guava.common.collect.ImmutableList;
@@ -124,48 +122,28 @@ public class Conversions {
     }
   }
 
+  /**
+   * Converts a statement to a request for {@code channel}; on a {@code TRIE_FORMAT} channel, a
+   * bound statement only skips result metadata once its {@code TRIE_ROWS} layout is cached.
+   */
   public static Message toMessage(
       Statement<?> statement,
       DriverExecutionProfile config,
       InternalDriverContext context,
       DriverChannel channel) {
-    boolean tryTrie =
-        channel != null
-            && channel.isTrieFormatEnabled()
-            && (statement instanceof BoundStatement || statement instanceof BatchStatement);
-    if (tryTrie) {
-      ConsistencyLevelRegistry consistencyLevelRegistry = context.getConsistencyLevelRegistry();
-      ConsistencyLevel consistency = statement.getConsistencyLevel();
-      int consistencyCode =
-          (consistency == null)
-              ? consistencyLevelRegistry.nameToCode(
-                  config.getString(DefaultDriverOption.REQUEST_CONSISTENCY))
-              : consistency.getProtocolCode();
-      ConsistencyLevel serialConsistency = statement.getSerialConsistencyLevel();
-      int serialConsistencyCode =
-          (serialConsistency == null)
-              ? consistencyLevelRegistry.nameToCode(
-                  config.getString(DefaultDriverOption.REQUEST_SERIAL_CONSISTENCY))
-              : serialConsistency.getProtocolCode();
-      long timestamp = statement.getQueryTimestamp();
-      if (timestamp == Statement.NO_DEFAULT_TIMESTAMP) {
-        timestamp = context.getTimestampGenerator().next();
-      }
-      int nowInSeconds = statement.getNowInSeconds();
-      TrieMutation trieMutation =
-          TrieMutationEncoder.tryEncode(
-              statement, consistencyCode, serialConsistencyCode, timestamp, nowInSeconds);
-      if (trieMutation != null) {
-        return trieMutation;
-      }
-      return toMessageWithResolvedParams(
-          statement, config, context, consistencyCode, serialConsistencyCode, timestamp);
-    }
-    return toMessage(statement, config, context);
+    return toMessage(statement, config, context, channel != null && channel.isTrieFormatEnabled());
   }
 
   public static Message toMessage(
       Statement<?> statement, DriverExecutionProfile config, InternalDriverContext context) {
+    return toMessage(statement, config, context, false);
+  }
+
+  private static Message toMessage(
+      Statement<?> statement,
+      DriverExecutionProfile config,
+      InternalDriverContext context,
+      boolean trieFormatEnabled) {
     ConsistencyLevelRegistry consistencyLevelRegistry = context.getConsistencyLevelRegistry();
     ConsistencyLevel consistency = statement.getConsistencyLevel();
     int consistencyCode =
@@ -173,6 +151,10 @@ public class Conversions {
             ? consistencyLevelRegistry.nameToCode(
                 config.getString(DefaultDriverOption.REQUEST_CONSISTENCY))
             : consistency.getProtocolCode();
+    int pageSize = statement.getPageSize();
+    if (pageSize <= 0) {
+      pageSize = config.getInt(DefaultDriverOption.REQUEST_PAGE_SIZE);
+    }
     ConsistencyLevel serialConsistency = statement.getSerialConsistencyLevel();
     int serialConsistencyCode =
         (serialConsistency == null)
@@ -182,21 +164,6 @@ public class Conversions {
     long timestamp = statement.getQueryTimestamp();
     if (timestamp == Statement.NO_DEFAULT_TIMESTAMP) {
       timestamp = context.getTimestampGenerator().next();
-    }
-    return toMessageWithResolvedParams(
-        statement, config, context, consistencyCode, serialConsistencyCode, timestamp);
-  }
-
-  private static Message toMessageWithResolvedParams(
-      Statement<?> statement,
-      DriverExecutionProfile config,
-      InternalDriverContext context,
-      int consistencyCode,
-      int serialConsistencyCode,
-      long timestamp) {
-    int pageSize = statement.getPageSize();
-    if (pageSize <= 0) {
-      pageSize = config.getInt(DefaultDriverOption.REQUEST_PAGE_SIZE);
     }
     CodecRegistry codecRegistry = context.getCodecRegistry();
     ProtocolVersion protocolVersion = context.getProtocolVersion();
@@ -241,8 +208,13 @@ public class Conversions {
           protocolVersion, DefaultProtocolFeature.UNSET_BOUND_VALUES)) {
         ensureAllSet(boundStatement);
       }
+      PreparedStatement preparedStatement = boundStatement.getPreparedStatement();
+      ByteBuffer resultMetadataId = preparedStatement.getResultMetadataId();
+      // A TRIE_ROWS response without result metadata also omits its layout, so keep requesting
+      // metadata until the layout for this result metadata id is cached.
       boolean skipMetadata =
-          boundStatement.getPreparedStatement().getResultSetDefinitions().size() > 0;
+          preparedStatement.getResultSetDefinitions().size() > 0
+              && (!trieFormatEnabled || getTrieLayout(preparedStatement, resultMetadataId) != null);
       QueryOptions queryOptions =
           new QueryOptions(
               consistencyCode,
@@ -255,9 +227,7 @@ public class Conversions {
               timestamp,
               null,
               nowInSeconds);
-      PreparedStatement preparedStatement = boundStatement.getPreparedStatement();
       ByteBuffer id = preparedStatement.getId();
-      ByteBuffer resultMetadataId = preparedStatement.getResultMetadataId();
       return new Execute(
           Bytes.getArray(id),
           (resultMetadataId == null) ? null : Bytes.getArray(resultMetadataId),
@@ -377,6 +347,26 @@ public class Conversions {
       ExecutionInfo executionInfo,
       CqlSession session,
       InternalDriverContext context) {
+    ByteBuffer resultMetadataId = null;
+    if (executionInfo.getRequest() instanceof BoundStatement) {
+      resultMetadataId =
+          ((BoundStatement) executionInfo.getRequest())
+              .getPreparedStatement()
+              .getResultMetadataId();
+    }
+    return toResultSet(result, executionInfo, session, context, resultMetadataId);
+  }
+
+  /**
+   * @param requestResultMetadataId the {@code result_metadata_id} sent with the request, used to
+   *     resolve the cached layout of a {@code TRIE_ROWS} response without metadata.
+   */
+  public static AsyncResultSet toResultSet(
+      Result result,
+      ExecutionInfo executionInfo,
+      CqlSession session,
+      InternalDriverContext context,
+      ByteBuffer requestResultMetadataId) {
     if (result instanceof Rows) {
       Rows rows = (Rows) result;
       Statement<?> statement = (Statement<?>) executionInfo.getRequest();
@@ -388,10 +378,11 @@ public class Conversions {
       Statement<?> statement = (Statement<?>) executionInfo.getRequest();
       ColumnDefinitions columnDefinitions =
           getResultDefinitions(trieRows.getMetadata(), statement, context);
+      TrieLayoutDescriptor layout = resolveTrieLayout(trieRows, statement, requestResultMetadataId);
       return new DefaultAsyncResultSet(
           columnDefinitions,
           executionInfo,
-          trieRows.rowIterator(columnDefinitions, context),
+          trieRows.rowIterator(layout, columnDefinitions, context),
           session);
     } else if (result instanceof Prepared) {
       // This should never happen
@@ -400,6 +391,49 @@ public class Conversions {
       // Void, SetKeyspace, SchemaChange
       return DefaultAsyncResultSet.empty(executionInfo);
     }
+  }
+
+  private static TrieLayoutDescriptor getTrieLayout(
+      PreparedStatement preparedStatement, ByteBuffer resultMetadataId) {
+    return (preparedStatement instanceof DefaultPreparedStatement)
+        ? ((DefaultPreparedStatement) preparedStatement).getTrieLayout(resultMetadataId)
+        : null;
+  }
+
+  /**
+   * Returns the layout of {@code trieRows}: the one it carries, which is then cached on the
+   * prepared statement, or else the one cached for {@code requestResultMetadataId}.
+   */
+  private static TrieLayoutDescriptor resolveTrieLayout(
+      TrieRows trieRows, Statement<?> statement, ByteBuffer requestResultMetadataId) {
+    PreparedStatement preparedStatement =
+        (statement instanceof BoundStatement)
+            ? ((BoundStatement) statement).getPreparedStatement()
+            : null;
+    if (trieRows.layout == null) {
+      TrieLayoutDescriptor cached =
+          (preparedStatement == null)
+              ? null
+              : getTrieLayout(preparedStatement, requestResultMetadataId);
+      if (cached == null) {
+        throw new IllegalStateException(
+            "Received TRIE_ROWS without metadata, but no layout is cached for result metadata id "
+                + (requestResultMetadataId == null
+                    ? "null"
+                    : Bytes.toHexString(requestResultMetadataId)));
+      }
+      return cached;
+    }
+    if (preparedStatement instanceof DefaultPreparedStatement) {
+      byte[] newResultMetadataId = trieRows.metadata.newResultMetadataId;
+      ((DefaultPreparedStatement) preparedStatement)
+          .setTrieLayout(
+              (newResultMetadataId == null)
+                  ? requestResultMetadataId
+                  : ByteBuffer.wrap(newResultMetadataId).asReadOnlyBuffer(),
+              trieRows.layout);
+    }
+    return trieRows.layout;
   }
 
   public static ColumnDefinitions getResultDefinitions(
@@ -441,37 +475,32 @@ public class Conversions {
             ? computePkIndices(variableDefinitions, context)
             : Ints.asList(pkIndicesInResponse);
 
-    DefaultPreparedStatement preparedStatement =
-        new DefaultPreparedStatement(
-            ByteBuffer.wrap(response.preparedQueryId).asReadOnlyBuffer(),
-            request.getQuery(),
-            variableDefinitions,
-            pkIndices,
-            (response.resultMetadataId == null)
-                ? null
-                : ByteBuffer.wrap(response.resultMetadataId).asReadOnlyBuffer(),
-            toColumnDefinitions(response.resultMetadata, context),
-            request.getKeyspace(),
-            NullAllowingImmutableMap.copyOf(request.getCustomPayload()),
-            request.getExecutionProfileNameForBoundStatements(),
-            request.getExecutionProfileForBoundStatements(),
-            request.getRoutingKeyspaceForBoundStatements(),
-            request.getRoutingKeyForBoundStatements(),
-            request.getRoutingTokenForBoundStatements(),
-            NullAllowingImmutableMap.copyOf(request.getCustomPayloadForBoundStatements()),
-            request.areBoundStatementsIdempotent(),
-            request.getTimeoutForBoundStatements(),
-            request.getPagingStateForBoundStatements(),
-            request.getPageSizeForBoundStatements(),
-            request.getConsistencyLevelForBoundStatements(),
-            request.getSerialConsistencyLevelForBoundStatements(),
-            request.areBoundStatementsTracing(),
-            context.getCodecRegistry(),
-            context.getProtocolVersion());
-    if (response instanceof TriePrepared) {
-      preparedStatement.setTrieWriteTemplate(((TriePrepared) response).trieWriteTemplate);
-    }
-    return preparedStatement;
+    return new DefaultPreparedStatement(
+        ByteBuffer.wrap(response.preparedQueryId).asReadOnlyBuffer(),
+        request.getQuery(),
+        variableDefinitions,
+        pkIndices,
+        (response.resultMetadataId == null)
+            ? null
+            : ByteBuffer.wrap(response.resultMetadataId).asReadOnlyBuffer(),
+        toColumnDefinitions(response.resultMetadata, context),
+        request.getKeyspace(),
+        NullAllowingImmutableMap.copyOf(request.getCustomPayload()),
+        request.getExecutionProfileNameForBoundStatements(),
+        request.getExecutionProfileForBoundStatements(),
+        request.getRoutingKeyspaceForBoundStatements(),
+        request.getRoutingKeyForBoundStatements(),
+        request.getRoutingTokenForBoundStatements(),
+        NullAllowingImmutableMap.copyOf(request.getCustomPayloadForBoundStatements()),
+        request.areBoundStatementsIdempotent(),
+        request.getTimeoutForBoundStatements(),
+        request.getPagingStateForBoundStatements(),
+        request.getPageSizeForBoundStatements(),
+        request.getConsistencyLevelForBoundStatements(),
+        request.getSerialConsistencyLevelForBoundStatements(),
+        request.areBoundStatementsTracing(),
+        context.getCodecRegistry(),
+        context.getProtocolVersion());
   }
 
   public static ColumnDefinitions toColumnDefinitions(

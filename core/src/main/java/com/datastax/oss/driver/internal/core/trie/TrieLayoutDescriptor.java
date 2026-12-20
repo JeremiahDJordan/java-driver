@@ -24,10 +24,15 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
-/** Inline self-contained layout metadata carried on every {@link TrieRows} response. */
+/**
+ * Table and projection layout carried on a {@link TrieRows} response whenever it includes result
+ * metadata; it is omitted when the request skipped metadata, and is then resolved from the prepared
+ * statement for the same {@code result_metadata_id}.
+ *
+ * <p>Static and regular projection slots carry no column index: a segment maps its trie column ids
+ * to them either by position among the static or regular slots, or through an explicit remap.
+ */
 public final class TrieLayoutDescriptor {
-
-  public static final byte LAYOUT_VERSION_1 = 1;
 
   public static final byte PARTITIONER_MURMUR3 = 0;
   public static final byte PARTITIONER_BYTE_ORDERED = 1;
@@ -71,7 +76,9 @@ public final class TrieLayoutDescriptor {
 
   public static final class ProjectionSlot {
     public final byte sourceKind;
+    /** Component position for {@code SOURCE_PK_COMP} and {@code SOURCE_CK_COMP}, else -1. */
     public final int index;
+
     public final byte complexKind;
     public final RawType cellPathType;
 
@@ -80,6 +87,18 @@ public final class TrieLayoutDescriptor {
       this.index = index;
       this.complexKind = complexKind;
       this.cellPathType = cellPathType;
+    }
+
+    public boolean isKeyComponent() {
+      return sourceKind == SOURCE_PK_COMP || sourceKind == SOURCE_CK_COMP;
+    }
+
+    public boolean isStatic() {
+      return sourceKind == SOURCE_STATIC_SIMPLE || sourceKind == SOURCE_STATIC_COMPLEX;
+    }
+
+    public boolean isRegular() {
+      return sourceKind == SOURCE_REGULAR_SIMPLE || sourceKind == SOURCE_REGULAR_COMPLEX;
     }
 
     public boolean isComplex() {
@@ -103,19 +122,16 @@ public final class TrieLayoutDescriptor {
     }
   }
 
-  public final byte layoutVersion;
   public final byte partitionerId;
   public final List<RawType> partitionKeyTypes;
   public final List<ClusteringComponent> clusteringComponents;
   public final List<ProjectionSlot> projectionSlots;
 
   public TrieLayoutDescriptor(
-      byte layoutVersion,
       byte partitionerId,
       List<RawType> partitionKeyTypes,
       List<ClusteringComponent> clusteringComponents,
       List<ProjectionSlot> projectionSlots) {
-    this.layoutVersion = layoutVersion;
     this.partitionerId = partitionerId;
     this.partitionKeyTypes = Collections.unmodifiableList(new ArrayList<>(partitionKeyTypes));
     this.clusteringComponents = Collections.unmodifiableList(new ArrayList<>(clusteringComponents));
@@ -124,10 +140,6 @@ public final class TrieLayoutDescriptor {
 
   public static <B> TrieLayoutDescriptor decode(
       B source, PrimitiveCodec<B> decoder, int protocolVersion) {
-    byte layoutVer = decoder.readByte(source);
-    if (layoutVer != LAYOUT_VERSION_1) {
-      throw new IllegalArgumentException("Unsupported TRIE_ROWS layout version: " + layoutVer);
-    }
     byte partId = decoder.readByte(source);
     if (partId < PARTITIONER_MURMUR3 || partId > PARTITIONER_RANDOM) {
       throw new IllegalArgumentException("Unsupported partitioner id: " + partId);
@@ -151,22 +163,23 @@ public final class TrieLayoutDescriptor {
     List<ProjectionSlot> slots = new ArrayList<>(Math.min(slotCount, 64));
     for (int i = 0; i < slotCount; i++) {
       byte sourceKind = decoder.readByte(source);
-      int idx = VIntCoding.readUnsignedVInt32(source, decoder);
+      int idx = -1;
       byte complexKind = COMPLEX_NONE;
       RawType cellPathType = null;
-      if (sourceKind == SOURCE_STATIC_COMPLEX || sourceKind == SOURCE_REGULAR_COMPLEX) {
+      if (sourceKind == SOURCE_PK_COMP || sourceKind == SOURCE_CK_COMP) {
+        idx = VIntCoding.readUnsignedVInt32(source, decoder);
+      } else if (sourceKind == SOURCE_STATIC_COMPLEX || sourceKind == SOURCE_REGULAR_COMPLEX) {
         complexKind = decoder.readByte(source);
         cellPathType = RawType.decode(source, decoder, protocolVersion);
-      } else if (sourceKind < SOURCE_PK_COMP || sourceKind > SOURCE_REGULAR_SIMPLE) {
+      } else if (sourceKind != SOURCE_STATIC_SIMPLE && sourceKind != SOURCE_REGULAR_SIMPLE) {
         throw new IllegalArgumentException("Invalid projection source kind: " + sourceKind);
       }
       slots.add(new ProjectionSlot(sourceKind, idx, complexKind, cellPathType));
     }
-    return new TrieLayoutDescriptor(layoutVer, partId, pkTypes, ckComps, slots);
+    return new TrieLayoutDescriptor(partId, pkTypes, ckComps, slots);
   }
 
   public <B> void encode(B dest, PrimitiveCodec<B> encoder, int protocolVersion) {
-    encoder.writeByte(layoutVersion, dest);
     encoder.writeByte(partitionerId, dest);
     VIntCoding.writeUnsignedVInt32(partitionKeyTypes.size(), dest, encoder);
     for (RawType pkType : partitionKeyTypes) {
@@ -180,7 +193,9 @@ public final class TrieLayoutDescriptor {
     VIntCoding.writeUnsignedVInt32(projectionSlots.size(), dest, encoder);
     for (ProjectionSlot slot : projectionSlots) {
       encoder.writeByte(slot.sourceKind, dest);
-      VIntCoding.writeUnsignedVInt32(slot.index, dest, encoder);
+      if (slot.isKeyComponent()) {
+        VIntCoding.writeUnsignedVInt32(slot.index, dest, encoder);
+      }
       if (slot.isComplex()) {
         encoder.writeByte(slot.complexKind, dest);
         slot.cellPathType.encode(dest, encoder, protocolVersion);
@@ -189,7 +204,7 @@ public final class TrieLayoutDescriptor {
   }
 
   public int encodedSize(int protocolVersion) {
-    int size = 2;
+    int size = 1;
     size += VIntCoding.computeUnsignedVIntSize(partitionKeyTypes.size());
     for (RawType pkType : partitionKeyTypes) {
       size += pkType.encodedSize(protocolVersion);
@@ -200,7 +215,10 @@ public final class TrieLayoutDescriptor {
     }
     size += VIntCoding.computeUnsignedVIntSize(projectionSlots.size());
     for (ProjectionSlot slot : projectionSlots) {
-      size += 1 + VIntCoding.computeUnsignedVIntSize(slot.index);
+      size += 1;
+      if (slot.isKeyComponent()) {
+        size += VIntCoding.computeUnsignedVIntSize(slot.index);
+      }
       if (slot.isComplex()) {
         size += 1 + slot.cellPathType.encodedSize(protocolVersion);
       }
@@ -213,8 +231,7 @@ public final class TrieLayoutDescriptor {
     if (this == o) return true;
     if (!(o instanceof TrieLayoutDescriptor)) return false;
     TrieLayoutDescriptor that = (TrieLayoutDescriptor) o;
-    return layoutVersion == that.layoutVersion
-        && partitionerId == that.partitionerId
+    return partitionerId == that.partitionerId
         && partitionKeyTypes.equals(that.partitionKeyTypes)
         && clusteringComponents.equals(that.clusteringComponents)
         && projectionSlots.equals(that.projectionSlots);
@@ -222,7 +239,6 @@ public final class TrieLayoutDescriptor {
 
   @Override
   public int hashCode() {
-    return Objects.hash(
-        layoutVersion, partitionerId, partitionKeyTypes, clusteringComponents, projectionSlots);
+    return Objects.hash(partitionerId, partitionKeyTypes, clusteringComponents, projectionSlots);
   }
 }

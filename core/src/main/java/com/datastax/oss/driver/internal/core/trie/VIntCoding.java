@@ -21,12 +21,8 @@ import com.datastax.oss.protocol.internal.PrimitiveCodec;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 
-/** Cassandra-compatible unsigned/signed VInt, EncodingStats, and Murmur3 hash utilities. */
+/** Cassandra-compatible unsigned/signed VInt and Murmur3 hash utilities. */
 public final class VIntCoding {
-
-  public static final long TIMESTAMP_EPOCH = 1442880000000000L; // 2015-09-22T00:00:00Z in micros
-  public static final long DELETION_TIME_EPOCH = 1442880000L; // 2015-09-22T00:00:00Z in seconds
-  public static final int TTL_EPOCH = 0;
 
   private VIntCoding() {}
 
@@ -190,40 +186,6 @@ public final class VIntCoding {
 
     public int remaining() {
       return end - pos;
-    }
-  }
-
-  /** Immutable copy of Cassandra EncodingStats for timestamp/localDeletionTime/TTL deltas. */
-  public static final class EncodingStats {
-    public static final EncodingStats NO_STATS =
-        new EncodingStats(TIMESTAMP_EPOCH, DELETION_TIME_EPOCH, TTL_EPOCH);
-
-    public final long minTimestamp;
-    public final long minLocalDeletionTime;
-    public final int minTtl;
-
-    public EncodingStats(long minTimestamp, long minLocalDeletionTime, int minTtl) {
-      this.minTimestamp = minTimestamp;
-      this.minLocalDeletionTime = minLocalDeletionTime;
-      this.minTtl = minTtl;
-    }
-
-    @Override
-    public boolean equals(Object o) {
-      if (this == o) return true;
-      if (!(o instanceof EncodingStats)) return false;
-      EncodingStats that = (EncodingStats) o;
-      return minTimestamp == that.minTimestamp
-          && minLocalDeletionTime == that.minLocalDeletionTime
-          && minTtl == that.minTtl;
-    }
-
-    @Override
-    public int hashCode() {
-      int h = Long.hashCode(minTimestamp);
-      h = 31 * h + Long.hashCode(minLocalDeletionTime);
-      h = 31 * h + minTtl;
-      return h;
     }
   }
 

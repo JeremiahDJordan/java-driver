@@ -30,12 +30,13 @@ import com.datastax.oss.driver.api.core.metadata.token.Token;
 import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
 import com.datastax.oss.driver.internal.core.data.ValuesHelper;
 import com.datastax.oss.driver.internal.core.session.RepreparePayload;
-import com.datastax.oss.driver.internal.core.trie.TrieWriteTemplate;
+import com.datastax.oss.driver.internal.core.trie.TrieLayoutDescriptor;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import net.jcip.annotations.ThreadSafe;
 
 @ThreadSafe
@@ -46,7 +47,6 @@ public class DefaultPreparedStatement implements PreparedStatement {
   private final ColumnDefinitions variableDefinitions;
   private final List<Integer> partitionKeyIndices;
   private volatile ResultMetadata resultMetadata;
-  private volatile TrieWriteTemplate trieWriteTemplate;
   private final CodecRegistry codecRegistry;
   private final ProtocolVersion protocolVersion;
   private final String executionProfileNameForBoundStatements;
@@ -93,7 +93,7 @@ public class DefaultPreparedStatement implements PreparedStatement {
     // the map in DefaultSession if no client reference the PreparedStatement anymore.
     this.repreparePayload = new RepreparePayload(id, query, keyspace, customPayloadForPrepare);
     this.variableDefinitions = variableDefinitions;
-    this.resultMetadata = new ResultMetadata(resultMetadataId, resultSetDefinitions);
+    this.resultMetadata = new ResultMetadata(resultMetadataId, resultSetDefinitions, null);
 
     this.executionProfileNameForBoundStatements = executionProfileNameForBoundStatements;
     this.executionProfileForBoundStatements = executionProfileForBoundStatements;
@@ -142,12 +142,25 @@ public class DefaultPreparedStatement implements PreparedStatement {
     return resultMetadata.resultMetadataId;
   }
 
-  public TrieWriteTemplate getTrieWriteTemplate() {
-    return trieWriteTemplate;
+  /**
+   * Returns the {@code TRIE_ROWS} layout cached for {@code resultMetadataId}, or null if none is
+   * cached for that id.
+   */
+  public TrieLayoutDescriptor getTrieLayout(ByteBuffer resultMetadataId) {
+    ResultMetadata current = this.resultMetadata;
+    return Objects.equals(current.resultMetadataId, resultMetadataId) ? current.trieLayout : null;
   }
 
-  public void setTrieWriteTemplate(TrieWriteTemplate trieWriteTemplate) {
-    this.trieWriteTemplate = trieWriteTemplate;
+  /**
+   * Caches the {@code TRIE_ROWS} layout for {@code resultMetadataId}; ignored if the statement's
+   * result metadata has since moved to another id.
+   */
+  public void setTrieLayout(ByteBuffer resultMetadataId, TrieLayoutDescriptor trieLayout) {
+    ResultMetadata current = this.resultMetadata;
+    if (Objects.equals(current.resultMetadataId, resultMetadataId)) {
+      this.resultMetadata =
+          new ResultMetadata(current.resultMetadataId, current.resultSetDefinitions, trieLayout);
+    }
   }
 
   @NonNull
@@ -159,7 +172,7 @@ public class DefaultPreparedStatement implements PreparedStatement {
   @Override
   public void setResultMetadata(
       @NonNull ByteBuffer newResultMetadataId, @NonNull ColumnDefinitions newResultSetDefinitions) {
-    this.resultMetadata = new ResultMetadata(newResultMetadataId, newResultSetDefinitions);
+    this.resultMetadata = new ResultMetadata(newResultMetadataId, newResultSetDefinitions, null);
   }
 
   @NonNull
@@ -223,10 +236,15 @@ public class DefaultPreparedStatement implements PreparedStatement {
   private static class ResultMetadata {
     private ByteBuffer resultMetadataId;
     private ColumnDefinitions resultSetDefinitions;
+    private TrieLayoutDescriptor trieLayout;
 
-    private ResultMetadata(ByteBuffer resultMetadataId, ColumnDefinitions resultSetDefinitions) {
+    private ResultMetadata(
+        ByteBuffer resultMetadataId,
+        ColumnDefinitions resultSetDefinitions,
+        TrieLayoutDescriptor trieLayout) {
       this.resultMetadataId = resultMetadataId;
       this.resultSetDefinitions = resultSetDefinitions;
+      this.trieLayout = trieLayout;
     }
   }
 }

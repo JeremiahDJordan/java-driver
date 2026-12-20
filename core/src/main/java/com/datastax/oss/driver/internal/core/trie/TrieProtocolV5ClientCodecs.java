@@ -36,14 +36,14 @@ import com.datastax.oss.protocol.internal.response.Ready;
 import com.datastax.oss.protocol.internal.response.Result;
 import com.datastax.oss.protocol.internal.response.Supported;
 import com.datastax.oss.protocol.internal.response.result.DefaultRows;
+import com.datastax.oss.protocol.internal.response.result.Prepared;
 import com.datastax.oss.protocol.internal.response.result.SchemaChange;
 import com.datastax.oss.protocol.internal.response.result.SetKeyspace;
 import com.datastax.oss.protocol.internal.response.result.Void;
 
 /**
- * Protocol V5 client {@link FrameCodec.CodecGroup} extending the standard V5 codecs with CEP-57
- * Stage B3 messages ({@link TrieRows} kind 6, {@link TriePrepared} flag {@code 0x10}, and {@link
- * TrieMutation} opcode 17) without requiring a fork of {@code native-protocol}.
+ * Protocol V5 client {@link FrameCodec.CodecGroup} extending the standard V5 codecs with the CEP-57
+ * {@link TrieRows} result kind ({@code 0x40}) without requiring a fork of {@code native-protocol}.
  */
 public class TrieProtocolV5ClientCodecs implements FrameCodec.CodecGroup {
 
@@ -58,8 +58,7 @@ public class TrieProtocolV5ClientCodecs implements FrameCodec.CodecGroup {
         .addEncoder(new Prepare.Codec(v5))
         .addEncoder(new Query.Codec(v5))
         .addEncoder(new Register.Codec(v5))
-        .addEncoder(new Startup.Codec(v5))
-        .addEncoder(new TrieMutation.Codec(v5));
+        .addEncoder(new Startup.Codec(v5));
 
     registry
         .addDecoder(new AuthChallenge.Codec(v5))
@@ -74,7 +73,7 @@ public class TrieProtocolV5ClientCodecs implements FrameCodec.CodecGroup {
                 new Void.SubCodec(v5),
                 new DefaultRows.SubCodec(v5),
                 new SetKeyspace.SubCodec(v5),
-                new TriePrepared.SubCodec(v5),
+                new Prepared.SubCodec(v5),
                 new SchemaChange.SubCodec(v5),
                 new TrieRows.SubCodec(v5)))
         .addDecoder(new Supported.Codec(v5));

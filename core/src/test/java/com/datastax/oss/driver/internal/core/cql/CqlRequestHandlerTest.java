@@ -19,32 +19,41 @@ package com.datastax.oss.driver.internal.core.cql;
 
 import static com.datastax.oss.driver.Assertions.assertThat;
 import static com.datastax.oss.driver.Assertions.assertThatStage;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.datastax.oss.driver.api.core.AllNodesFailedException;
 import com.datastax.oss.driver.api.core.CqlIdentifier;
+import com.datastax.oss.driver.api.core.DefaultProtocolVersion;
 import com.datastax.oss.driver.api.core.DriverTimeoutException;
 import com.datastax.oss.driver.api.core.NoNodeAvailableException;
 import com.datastax.oss.driver.api.core.NodeUnavailableException;
 import com.datastax.oss.driver.api.core.config.DefaultDriverOption;
 import com.datastax.oss.driver.api.core.cql.AsyncResultSet;
 import com.datastax.oss.driver.api.core.cql.BoundStatement;
+import com.datastax.oss.driver.api.core.cql.ColumnDefinition;
 import com.datastax.oss.driver.api.core.cql.ColumnDefinitions;
 import com.datastax.oss.driver.api.core.cql.ExecutionInfo;
 import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.datastax.oss.driver.api.core.cql.Row;
 import com.datastax.oss.driver.api.core.cql.Statement;
 import com.datastax.oss.driver.api.core.metadata.Node;
+import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
+import com.datastax.oss.driver.internal.core.channel.DriverChannel;
+import com.datastax.oss.driver.internal.core.channel.ResponseCallback;
 import com.datastax.oss.driver.internal.core.session.RepreparePayload;
 import com.datastax.oss.driver.internal.core.trie.ByteComparableCodec;
 import com.datastax.oss.driver.internal.core.trie.OnDiskTrieImmediateWriter;
 import com.datastax.oss.driver.internal.core.trie.TrieLayoutDescriptor;
 import com.datastax.oss.driver.internal.core.trie.TrieRows;
-import com.datastax.oss.driver.internal.core.trie.VIntCoding;
 import com.datastax.oss.driver.internal.core.util.concurrent.CapturingTimer.CapturedTimeout;
+import com.datastax.oss.protocol.internal.Message;
 import com.datastax.oss.protocol.internal.ProtocolConstants;
+import com.datastax.oss.protocol.internal.request.Execute;
 import com.datastax.oss.protocol.internal.request.Prepare;
 import com.datastax.oss.protocol.internal.response.error.Unprepared;
 import com.datastax.oss.protocol.internal.response.result.ColumnSpec;
@@ -56,6 +65,7 @@ import com.datastax.oss.protocol.internal.util.Bytes;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
@@ -64,7 +74,9 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 
 public class CqlRequestHandlerTest extends CqlRequestHandlerTestBase {
 
@@ -262,37 +274,12 @@ public class CqlRequestHandlerTest extends CqlRequestHandlerTestBase {
   }
 
   @Test
-  public void should_fail_trie_rows_with_row_order_on_trie_format_1_connection() {
+  public void should_emit_trie_rows_in_row_order() {
     try (RequestHandlerTestHarness harness =
         RequestHandlerTestHarness.builder()
             .withResponse(node1, defaultFrameOf(trieRowsWithRowOrder()))
             .build()) {
-      when(harness.getChannel(node1).getTrieFormatVersion()).thenReturn(1);
-
-      CompletionStage<AsyncResultSet> resultSetFuture =
-          new CqlRequestHandler(
-                  UNDEFINED_IDEMPOTENCE_STATEMENT,
-                  harness.getSession(),
-                  harness.getContext(),
-                  "test")
-              .handle();
-
-      assertThatStage(resultSetFuture)
-          .isFailed(
-              error ->
-                  assertThat(error)
-                      .isInstanceOf(IllegalStateException.class)
-                      .hasMessageContaining("TRIE_FORMAT=1"));
-    }
-  }
-
-  @Test
-  public void should_emit_trie_rows_in_row_order_on_trie_format_2_connection() {
-    try (RequestHandlerTestHarness harness =
-        RequestHandlerTestHarness.builder()
-            .withResponse(node1, defaultFrameOf(trieRowsWithRowOrder()))
-            .build()) {
-      when(harness.getChannel(node1).getTrieFormatVersion()).thenReturn(2);
+      when(harness.getChannel(node1).isTrieFormatEnabled()).thenReturn(true);
 
       CompletionStage<AsyncResultSet> resultSetFuture =
           new CqlRequestHandler(
@@ -314,12 +301,213 @@ public class CqlRequestHandlerTest extends CqlRequestHandlerTestBase {
     }
   }
 
+  @Test
+  public void should_skip_metadata_once_trie_layout_is_cached_and_refresh_it_on_metadata_change() {
+    ByteBuffer id1 = Bytes.fromHexString("0x0101");
+    ByteBuffer id2 = Bytes.fromHexString("0x0202");
+    DefaultPreparedStatement ps = preparedStatement(id1, specs("ck", "v"));
+    BoundStatement bound = ps.bind();
+
+    // SELECT ck, v: the first EXECUTE asks for metadata and caches the layout.
+    Execute first =
+        execute(
+            bound,
+            true,
+            trieRows(new RowsMetadata(specs("ck", "v"), null, null, null), layout(2)),
+            resultSet -> assertThat(values(resultSet)).containsExactly(1, 10));
+    assertThat(first.options.skipMetadata).isFalse();
+    assertThat(first.resultMetadataId).isEqualTo(Bytes.getArray(id1));
+
+    // The next one skips metadata and decodes TRIE_ROWS without a layout from the cache.
+    Execute second =
+        execute(
+            bound,
+            true,
+            trieRows(new RowsMetadata(2, null, null, null), null),
+            resultSet -> assertThat(values(resultSet)).containsExactly(1, 10));
+    assertThat(second.options.skipMetadata).isTrue();
+
+    // A schema change returns new metadata and layout, which replace the cached ones.
+    Execute third =
+        execute(
+            bound,
+            true,
+            trieRows(
+                new RowsMetadata(specs("ck", "v", "w"), null, null, Bytes.getArray(id2)),
+                layout(3)),
+            resultSet -> assertThat(values(resultSet)).containsExactly(1, 10, 100));
+    assertThat(third.options.skipMetadata).isTrue();
+    assertThat(third.resultMetadataId).isEqualTo(Bytes.getArray(id1));
+
+    Execute fourth =
+        execute(
+            bound,
+            true,
+            trieRows(new RowsMetadata(3, null, null, null), null),
+            resultSet -> assertThat(values(resultSet)).containsExactly(1, 10, 100));
+    assertThat(fourth.options.skipMetadata).isTrue();
+    assertThat(fourth.resultMetadataId).isEqualTo(Bytes.getArray(id2));
+  }
+
+  @Test
+  public void should_skip_metadata_without_trie_format() {
+    DefaultPreparedStatement ps =
+        preparedStatement(Bytes.fromHexString("0x0101"), specs("message"));
+    Execute sent = execute(ps.bind(), false, singleRow(), resultSet -> {});
+    assertThat(sent.options.skipMetadata).isTrue();
+  }
+
+  @Test
+  public void should_fail_trie_rows_without_metadata_when_no_layout_is_cached() {
+    BoundStatement bound =
+        preparedStatement(Bytes.fromHexString("0x0101"), specs("ck", "v")).bind();
+    try (RequestHandlerTestHarness harness =
+        RequestHandlerTestHarness.builder()
+            .withResponse(
+                node1, defaultFrameOf(trieRows(new RowsMetadata(2, null, null, null), null)))
+            .build()) {
+      when(harness.getChannel(node1).isTrieFormatEnabled()).thenReturn(true);
+
+      CompletionStage<AsyncResultSet> resultSetFuture =
+          new CqlRequestHandler(bound, harness.getSession(), harness.getContext(), "test").handle();
+
+      assertThatStage(resultSetFuture)
+          .isFailed(
+              error ->
+                  assertThat(error)
+                      .isInstanceOf(IllegalStateException.class)
+                      .hasMessageContaining("no layout is cached"));
+    }
+  }
+
+  /** Executes {@code statement} against a node answering {@code response}, returns the EXECUTE. */
+  private Execute execute(
+      BoundStatement statement,
+      boolean trieFormatEnabled,
+      Message response,
+      Consumer<AsyncResultSet> resultCheck) {
+    try (RequestHandlerTestHarness harness =
+        RequestHandlerTestHarness.builder().withResponse(node1, defaultFrameOf(response)).build()) {
+      DriverChannel channel = harness.getChannel(node1);
+      when(channel.isTrieFormatEnabled()).thenReturn(trieFormatEnabled);
+
+      CompletionStage<AsyncResultSet> resultSetFuture =
+          new CqlRequestHandler(statement, harness.getSession(), harness.getContext(), "test")
+              .handle();
+
+      assertThatStage(resultSetFuture).isSuccess(resultCheck::accept);
+      ArgumentCaptor<Message> sent = ArgumentCaptor.forClass(Message.class);
+      verify(channel).write(sent.capture(), anyBoolean(), anyMap(), any(ResponseCallback.class));
+      return (Execute) sent.getValue();
+    }
+  }
+
+  private static DefaultPreparedStatement preparedStatement(
+      ByteBuffer resultMetadataId, List<ColumnSpec> resultSpecs) {
+    List<ColumnDefinition> resultDefinitions = new ArrayList<>();
+    for (ColumnSpec spec : resultSpecs) {
+      resultDefinitions.add(new DefaultColumnDefinition(spec, null));
+    }
+    return new DefaultPreparedStatement(
+        Bytes.fromHexString("0xffff"),
+        "SELECT ...",
+        EmptyColumnDefinitions.INSTANCE,
+        Collections.emptyList(),
+        resultMetadataId,
+        DefaultColumnDefinitions.valueOf(resultDefinitions),
+        null,
+        Collections.emptyMap(),
+        null,
+        null,
+        null,
+        null,
+        null,
+        Collections.emptyMap(),
+        null,
+        null,
+        null,
+        5000,
+        null,
+        null,
+        false,
+        CodecRegistry.DEFAULT,
+        DefaultProtocolVersion.V5);
+  }
+
+  private static List<ColumnSpec> specs(String... names) {
+    RawType intType = RawType.PRIMITIVES.get(ProtocolConstants.DataType.INT);
+    List<ColumnSpec> specs = new ArrayList<>();
+    for (int i = 0; i < names.length; i++) {
+      specs.add(new ColumnSpec("ks", "table", names[i], i, intType));
+    }
+    return specs;
+  }
+
+  private static List<Integer> values(AsyncResultSet resultSet) {
+    Row row = resultSet.one();
+    assertThat(resultSet.remaining()).isZero();
+    List<Integer> values = new ArrayList<>();
+    for (int i = 0; i < resultSet.getColumnDefinitions().size(); i++) {
+      values.add(row.getBytesUnsafe(i).getInt(0));
+    }
+    return values;
+  }
+
+  /** Layout of {@code SELECT ck, v} or {@code SELECT ck, v, w} on {@code (pk, ck, v, w)}. */
+  private static TrieLayoutDescriptor layout(int columns) {
+    RawType intType = RawType.PRIMITIVES.get(ProtocolConstants.DataType.INT);
+    List<TrieLayoutDescriptor.ProjectionSlot> slots = new ArrayList<>();
+    slots.add(
+        new TrieLayoutDescriptor.ProjectionSlot(
+            TrieLayoutDescriptor.SOURCE_CK_COMP, 0, TrieLayoutDescriptor.COMPLEX_NONE, null));
+    for (int i = 1; i < columns; i++) {
+      slots.add(
+          new TrieLayoutDescriptor.ProjectionSlot(
+              TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE,
+              -1,
+              TrieLayoutDescriptor.COMPLEX_NONE,
+              null));
+    }
+    return new TrieLayoutDescriptor(
+        TrieLayoutDescriptor.PARTITIONER_MURMUR3,
+        Collections.singletonList(intType),
+        Collections.singletonList(new TrieLayoutDescriptor.ClusteringComponent(intType, false)),
+        slots);
+  }
+
+  /** Single partition with row {@code ck = 1, v = 10, w = 100} (regular trie columns 0 and 1). */
+  private static TrieRows trieRows(RowsMetadata metadata, TrieLayoutDescriptor layout) {
+    RawType intType = RawType.PRIMITIVES.get(ProtocolConstants.DataType.INT);
+    byte[] ckKey =
+        ByteComparableCodec.encodeClustering(
+            Collections.singletonList(new TrieLayoutDescriptor.ClusteringComponent(intType, false)),
+            Collections.singletonList(ByteBuffer.allocate(4).putInt(0, 1)));
+    List<OnDiskTrieImmediateWriter.Entry> live = new ArrayList<>();
+    live.add(new OnDiskTrieImmediateWriter.Entry(new byte[0], new byte[] {6}));
+    live.add(new OnDiskTrieImmediateWriter.Entry(ckKey, new byte[] {8}));
+    for (int col = 0; col < 2; col++) {
+      byte[] cell = ByteBuffer.allocate(7).put((byte) 9).put((byte) 0).put((byte) 0).array();
+      ByteBuffer.wrap(cell).putInt(3, col == 0 ? 10 : 100);
+      byte[] key = Arrays.copyOf(ckKey, ckKey.length + 1);
+      key[ckKey.length] = ByteComparableCodec.encodeUnsignedVarInt(col)[0];
+      live.add(new OnDiskTrieImmediateWriter.Entry(key, cell));
+    }
+    byte[] trieBytes = OnDiskTrieImmediateWriter.writeDeletionAware(live, Collections.emptyList());
+    TrieRows.Segment segment =
+        new TrieRows.Segment(
+            TrieRows.SEGMENT_FLAG_SINGLE_PARTITION,
+            1,
+            ByteBuffer.allocate(4).putInt(0, 7),
+            trieBytes,
+            null);
+    return new TrieRows(metadata, layout, Collections.singletonList(segment));
+  }
+
   // Single partition with clustering rows ck = 0, 1, 2, emitted as 2, 0, 1.
   private static TrieRows trieRowsWithRowOrder() {
     RawType intType = RawType.PRIMITIVES.get(ProtocolConstants.DataType.INT);
     TrieLayoutDescriptor layout =
         new TrieLayoutDescriptor(
-            TrieLayoutDescriptor.LAYOUT_VERSION_1,
             TrieLayoutDescriptor.PARTITIONER_MURMUR3,
             Collections.singletonList(intType),
             Collections.singletonList(new TrieLayoutDescriptor.ClusteringComponent(intType, false)),
@@ -344,12 +532,6 @@ public class CqlRequestHandlerTest extends CqlRequestHandlerTestBase {
             (byte) (TrieRows.SEGMENT_FLAG_SINGLE_PARTITION | TrieRows.SEGMENT_FLAG_HAS_ROW_ORDER),
             3,
             ByteBuffer.allocate(4).putInt(0, 7),
-            VIntCoding.EncodingStats.NO_STATS,
-            new int[0],
-            new int[0],
-            new int[0],
-            new int[0],
-            trieBytes.length,
             trieBytes,
             new int[] {2, 0, 1});
     RowsMetadata metadata =

@@ -201,20 +201,14 @@ class ProtocolInitHandler extends ConnectInitHandler {
       if (enabled && initialProtocolVersion.getCode() == ProtocolConstants.Version.V5) {
         Map<String, List<String>> supported = channel.attr(DriverChannel.OPTIONS_KEY).get();
         List<String> trieVersions = supported == null ? null : supported.get("TRIE_FORMAT");
-        String trieVersion = null;
-        if (trieVersions != null && trieVersions.contains("2")) {
-          trieVersion = "2";
-        } else if (trieVersions != null && trieVersions.contains("1")) {
-          trieVersion = "1";
-        }
-        if (trieVersion != null) {
+        if (trieVersions != null && trieVersions.contains("1")) {
           Map<String, String> copy = new HashMap<>(base);
-          copy.put("TRIE_FORMAT", trieVersion);
-          channel.attr(DriverChannel.TRIE_FORMAT_KEY).set(Integer.parseInt(trieVersion));
+          copy.put("TRIE_FORMAT", "1");
+          channel.attr(DriverChannel.TRIE_FORMAT_KEY).set(true);
           return copy;
         }
       }
-      channel.attr(DriverChannel.TRIE_FORMAT_KEY).set(0);
+      channel.attr(DriverChannel.TRIE_FORMAT_KEY).set(false);
       return base;
     }
 
