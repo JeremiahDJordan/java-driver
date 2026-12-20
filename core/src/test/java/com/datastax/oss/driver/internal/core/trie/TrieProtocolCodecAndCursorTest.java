@@ -921,6 +921,257 @@ public class TrieProtocolCodecAndCursorTest {
         .hasMessageContaining("single-segment");
   }
 
+  @Test
+  public void should_reject_zero_count_segment_with_rows_and_share_static_collections() {
+    RawType intType = RawType.PRIMITIVES.get(ProtocolConstants.DataType.INT);
+    RawType textType = RawType.PRIMITIVES.get(ProtocolConstants.DataType.VARCHAR);
+    RawType setType = new RawType.RawSet(textType);
+
+    // 1. Zero-count ordered segment whose liveTrieBytes actually contains rows must be rejected.
+    TrieRows nonEmpty = annTopKRows(4, new int[] {1, 2});
+    TrieRows.Segment realSeg = nonEmpty.segments.get(0);
+    TrieRows.Segment zeroDeclared =
+        new TrieRows.Segment(
+            TrieRows.SEGMENT_FLAG_HAS_ROW_ORDER,
+            0,
+            null,
+            realSeg.encodingStats,
+            realSeg.staticTrieColIds,
+            realSeg.staticLayoutColIds,
+            realSeg.regularTrieColIds,
+            realSeg.regularLayoutColIds,
+            realSeg.liveTrieRootPos,
+            realSeg.liveTrieBytes,
+            new int[0]);
+    TrieRows badOrdered =
+        new TrieRows(nonEmpty.metadata, nonEmpty.layout, Collections.singletonList(zeroDeclared));
+    assertThatThrownBy(() -> badOrdered.rowIterator(annTopKDefinitions(4), null).hasNext())
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("more rows than declared");
+
+    // 2. Ordered single-partition segment with a static set caches the assembled buffer across
+    // rows.
+    TrieLayoutDescriptor layout =
+        new TrieLayoutDescriptor(
+            TrieLayoutDescriptor.LAYOUT_VERSION_1,
+            TrieLayoutDescriptor.PARTITIONER_MURMUR3,
+            Collections.singletonList(intType),
+            Collections.singletonList(new TrieLayoutDescriptor.ClusteringComponent(intType, false)),
+            Arrays.asList(
+                new TrieLayoutDescriptor.ProjectionSlot(
+                    TrieLayoutDescriptor.SOURCE_PK_COMP,
+                    0,
+                    TrieLayoutDescriptor.COMPLEX_NONE,
+                    null),
+                new TrieLayoutDescriptor.ProjectionSlot(
+                    TrieLayoutDescriptor.SOURCE_CK_COMP,
+                    0,
+                    TrieLayoutDescriptor.COMPLEX_NONE,
+                    null),
+                new TrieLayoutDescriptor.ProjectionSlot(
+                    TrieLayoutDescriptor.SOURCE_STATIC_COMPLEX,
+                    0,
+                    TrieLayoutDescriptor.COMPLEX_SET,
+                    textType)));
+
+    List<OnDiskTrieImmediateWriter.Entry> entries = new ArrayList<>();
+    entries.add(new OnDiskTrieImmediateWriter.Entry(new byte[0], new byte[] {1}));
+    byte[] staticPrefix = new byte[] {(byte) ByteComparableCodec.EXCLUDED};
+    entries.add(new OnDiskTrieImmediateWriter.Entry(staticPrefix, new byte[] {8}));
+    byte[] staticCol = concat(staticPrefix, ByteComparableCodec.encodeUnsignedVarInt(0));
+    entries.add(new OnDiskTrieImmediateWriter.Entry(staticCol, new byte[] {5}));
+    byte[] elemPath =
+        concat(
+            staticCol,
+            ByteComparableCodec.encodeCellPath(
+                textType, ByteBuffer.wrap("shared-elem".getBytes(StandardCharsets.UTF_8))));
+    entries.add(new OnDiskTrieImmediateWriter.Entry(elemPath, cellPayload(new byte[0])));
+    for (int ck = 1; ck <= 2; ck++) {
+      byte[] ckKey =
+          ByteComparableCodec.encodeClustering(
+              layout.clusteringComponents,
+              Collections.singletonList(ByteBuffer.allocate(4).putInt(0, ck)));
+      entries.add(new OnDiskTrieImmediateWriter.Entry(ckKey, new byte[] {4, 0, 0}));
+    }
+    entries.sort((a, b) -> compareUnsigned(a.key, b.key));
+    byte[] trieBytes =
+        OnDiskTrieImmediateWriter.writeDeletionAware(entries, Collections.emptyList());
+
+    TrieRows.Segment seg =
+        new TrieRows.Segment(
+            (byte)
+                (TrieRows.SEGMENT_FLAG_SINGLE_PARTITION
+                    | TrieRows.SEGMENT_FLAG_HAS_STATIC_ROW
+                    | TrieRows.SEGMENT_FLAG_HAS_ROW_ORDER),
+            2,
+            ByteBuffer.allocate(4).putInt(0, 7),
+            new VIntCoding.EncodingStats(1_700_000_000_000_000L, 1_442_880_000L, 0),
+            new int[] {0},
+            new int[] {0},
+            new int[0],
+            new int[0],
+            trieBytes.length,
+            trieBytes,
+            new int[] {1, 0});
+    RowsMetadata meta =
+        new RowsMetadata(
+            Arrays.asList(
+                new ColumnSpec("ks", "t", "pk", 0, intType),
+                new ColumnSpec("ks", "t", "ck", 1, intType),
+                new ColumnSpec("ks", "t", "s", 2, setType)),
+            null,
+            null,
+            null);
+    ColumnDefinitions defs =
+        DefaultColumnDefinitions.valueOf(
+            Arrays.asList(
+                new DefaultColumnDefinition(meta.columnSpecs.get(0), null),
+                new DefaultColumnDefinition(meta.columnSpecs.get(1), null),
+                new DefaultColumnDefinition(meta.columnSpecs.get(2), null)));
+    TrieRows orderedStatic = new TrieRows(meta, layout, Collections.singletonList(seg));
+    List<Row> out = new ArrayList<>();
+    orderedStatic.rowIterator(defs, null).forEachRemaining(out::add);
+    assertThat(out).hasSize(2);
+    assertThat(out.get(0).getBytesUnsafe(1).getInt(0)).isEqualTo(2);
+    assertThat(out.get(1).getBytesUnsafe(1).getInt(0)).isEqualTo(1);
+    ByteBuffer s0 = out.get(0).getBytesUnsafe(2);
+    ByteBuffer s1 = out.get(1).getBytesUnsafe(2);
+    assertThat(s0).isEqualTo(s1);
+    assertThat(s0).isNotSameAs(s1);
+  }
+
+  @Test
+  public void should_encode_placeholder_stats_clamp_long_ttl_and_compute_exact_data_size() {
+    RawType intType = RawType.PRIMITIVES.get(ProtocolConstants.DataType.INT);
+    RawType textType = RawType.PRIMITIVES.get(ProtocolConstants.DataType.VARCHAR);
+    UUID tableId = UUID.randomUUID();
+
+    ColumnDefinitions varDefs =
+        DefaultColumnDefinitions.valueOf(
+            Arrays.asList(
+                new DefaultColumnDefinition(new ColumnSpec("ks", "t", "pk", 0, intType), null),
+                new DefaultColumnDefinition(new ColumnSpec("ks", "t", "v", 1, textType), null),
+                new DefaultColumnDefinition(new ColumnSpec("ks", "t", "ttl", 2, intType), null)));
+    DefaultPreparedStatement ps =
+        new DefaultPreparedStatement(
+            ByteBuffer.wrap(new byte[] {9, 9}),
+            "INSERT INTO ks.t (pk, v) VALUES (?, ?) USING TTL ?",
+            varDefs,
+            Collections.singletonList(0),
+            ByteBuffer.allocate(0),
+            EmptyColumnDefinitions.INSTANCE,
+            null,
+            Collections.emptyMap(),
+            null,
+            null,
+            null,
+            null,
+            null,
+            Collections.emptyMap(),
+            null,
+            null,
+            null,
+            5000,
+            null,
+            null,
+            false,
+            CodecRegistry.DEFAULT,
+            DefaultProtocolVersion.V5);
+    TrieWriteTemplate tpl =
+        new TrieWriteTemplate(
+            TrieWriteTemplate.TEMPLATE_VERSION_1,
+            tableId,
+            0x4444L,
+            TrieWriteTemplate.KIND_INSERT,
+            0,
+            TrieLayoutDescriptor.PARTITIONER_MURMUR3,
+            -1,
+            2,
+            Collections.singletonList(intType),
+            new int[] {0},
+            Collections.emptyList(),
+            new int[0],
+            Collections.singletonList(
+                new TrieWriteTemplate.ColumnBinding(
+                    "v", false, 0, 1, TrieLayoutDescriptor.COMPLEX_NONE, null, textType, false)));
+    ps.setTrieWriteTemplate(tpl);
+
+    // 1. Non-expiring INSERT without client timestamp/nowInSec: liveness(8) + cell(20 + 5) = 33.
+    BoundStatement noTtl = ps.boundStatementBuilder().setInt(0, 1).setString(1, "hello").build();
+    TrieMutation mut =
+        TrieMutationEncoder.tryEncode(
+            noTtl,
+            ProtocolConstants.ConsistencyLevel.ONE,
+            ProtocolConstants.ConsistencyLevel.SERIAL,
+            com.datastax.oss.driver.api.core.cql.Statement.NO_DEFAULT_TIMESTAMP,
+            com.datastax.oss.driver.api.core.cql.Statement.NO_NOW_IN_SECONDS);
+    assertThat(mut).isNotNull();
+    assertThat(mut.flags & TrieMutation.FLAG_HAS_CLIENT_TIMESTAMP).isZero();
+    long[] header = parseMutationHeaderStats(mut.entries.get(0).triePartitionUpdateBytes);
+    assertThat(header[0]).isEqualTo(33L);
+    assertThat(header[1]).isGreaterThan(VIntCoding.TIMESTAMP_EPOCH + 1_000_000_000L);
+    assertThat(header[2]).isEqualTo(VIntCoding.DELETION_TIME_EPOCH);
+    assertThat(header[3]).isEqualTo(0L);
+
+    // 2. 15-year TTL without client nowInSec clamps placeholder base instead of falling back:
+    // liveness(20) + cell(20 + 5) = 45.
+    int longTtl = 15 * 365 * 24 * 60 * 60;
+    BoundStatement withLongTtl = ps.boundStatementBuilder(1, "hello", longTtl).build();
+    TrieMutation ttlMut =
+        TrieMutationEncoder.tryEncode(
+            withLongTtl,
+            ProtocolConstants.ConsistencyLevel.ONE,
+            ProtocolConstants.ConsistencyLevel.SERIAL,
+            com.datastax.oss.driver.api.core.cql.Statement.NO_DEFAULT_TIMESTAMP,
+            com.datastax.oss.driver.api.core.cql.Statement.NO_NOW_IN_SECONDS);
+    assertThat(ttlMut).isNotNull();
+    long[] ttlHeader = parseMutationHeaderStats(ttlMut.entries.get(0).triePartitionUpdateBytes);
+    assertThat(ttlHeader[0]).isEqualTo(45L);
+    assertThat(ttlHeader[2])
+        .isGreaterThan(VIntCoding.DELETION_TIME_EPOCH)
+        .isLessThanOrEqualTo(Integer.MAX_VALUE - 1L);
+    assertThat(ttlHeader[3]).isEqualTo(longTtl);
+
+    // 3. Explicit nowInSec + ttl == Integer.MAX_VALUE falls back cleanly.
+    BoundStatement atLimit = ps.boundStatementBuilder(1, "hello", 10).build();
+    TrieMutation limitMut =
+        TrieMutationEncoder.tryEncode(
+            atLimit,
+            ProtocolConstants.ConsistencyLevel.ONE,
+            ProtocolConstants.ConsistencyLevel.SERIAL,
+            1_700_000_000_000_000L,
+            Integer.MAX_VALUE - 10);
+    assertThat(limitMut).isNull();
+
+    // 4. Null cell tombstone on INSERT: liveness(8) + tombstone cell(20) = 28.
+    BoundStatement nullCell = ps.boundStatementBuilder().setInt(0, 1).setToNull(1).build();
+    TrieMutation nullMut =
+        TrieMutationEncoder.tryEncode(
+            nullCell,
+            ProtocolConstants.ConsistencyLevel.ONE,
+            ProtocolConstants.ConsistencyLevel.SERIAL,
+            com.datastax.oss.driver.api.core.cql.Statement.NO_DEFAULT_TIMESTAMP,
+            com.datastax.oss.driver.api.core.cql.Statement.NO_NOW_IN_SECONDS);
+    assertThat(nullMut).isNotNull();
+    long[] nullHeader = parseMutationHeaderStats(nullMut.entries.get(0).triePartitionUpdateBytes);
+    assertThat(nullHeader[0]).isEqualTo(28L);
+    assertThat(nullHeader[2]).isGreaterThan(VIntCoding.DELETION_TIME_EPOCH + 1000L);
+  }
+
+  private static long[] parseMutationHeaderStats(byte[] payload) {
+    VIntCoding.ByteCursor bc = new VIntCoding.ByteCursor(payload, 0, payload.length);
+    int pkLen = (int) bc.readUnsignedVInt();
+    bc.pos += pkLen;
+    bc.readUnsignedByte(); // flags
+    bc.readUnsignedVInt(); // rows
+    bc.readUnsignedVInt(); // tombstones
+    long dataSize = bc.readUnsignedVInt();
+    long minTs = VIntCoding.TIMESTAMP_EPOCH + bc.readUnsignedVInt();
+    long minLdt = VIntCoding.DELETION_TIME_EPOCH + bc.readUnsignedVInt();
+    long minTtl = bc.readUnsignedVInt();
+    return new long[] {dataSize, minTs, minLdt, minTtl};
+  }
+
   /**
    * Multi-partition Top-K segment over {@code (pk int PRIMARY KEY, title text, embedding
    * vector<float, dims>)}, whose rows are emitted in {@code pksInScoreOrder}.

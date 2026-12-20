@@ -196,8 +196,13 @@ public final class TrieMutationEncoder {
     List<ByteBuffer> values = bs.getValues();
 
     // Resolve timestamp (explicit USING TIMESTAMP ? overrides defaultTimestamp).
+    // When no client timestamp is supplied, use current wall-clock micros as the delta base so
+    // EncodingStats.minTimestamp matches the current epoch width.
     boolean usesClientTs = hasDefaultTs;
-    long ts = hasDefaultTs ? defaultTs : VIntCoding.TIMESTAMP_EPOCH + 1L;
+    long ts =
+        hasDefaultTs
+            ? defaultTs
+            : Math.max(VIntCoding.TIMESTAMP_EPOCH + 1L, System.currentTimeMillis() * 1000L);
     if (tpl.timestampBindIndex >= 0) {
       if (!bs.isSet(tpl.timestampBindIndex)) {
         return null;
@@ -269,7 +274,6 @@ public final class TrieMutationEncoder {
     }
 
     // Build live and deletion trie entries with canonical EncodingStats.
-    long nowBase = hasNowInSec ? defaultNowInSec : VIntCoding.DELETION_TIME_EPOCH;
     List<OnDiskTrieImmediateWriter.Entry> liveEntries = new ArrayList<>();
     List<OnDiskTrieImmediateWriter.Entry> delEntries = new ArrayList<>();
 
@@ -324,6 +328,16 @@ public final class TrieMutationEncoder {
     if (ts == Long.MIN_VALUE) {
       return null;
     }
+    long maxAllowedLdt = Integer.MAX_VALUE - 1L;
+    long nowBase;
+    if (hasNowInSec) {
+      nowBase = defaultNowInSec;
+    } else {
+      long maxPlaceholderBase = anyExpiring ? (maxAllowedLdt - ttl) : maxAllowedLdt;
+      long approxNowSec = System.currentTimeMillis() / 1000L;
+      nowBase =
+          Math.max(VIntCoding.DELETION_TIME_EPOCH + 1L, Math.min(approxNowSec, maxPlaceholderBase));
+    }
     long minTs = hasComplexOverwrite ? (ts - 1L) : ts;
     long minLdt =
         anyDeletion ? nowBase : (anyExpiring ? (nowBase + ttl) : VIntCoding.DELETION_TIME_EPOCH);
@@ -331,8 +345,8 @@ public final class TrieMutationEncoder {
     if (minTs < VIntCoding.TIMESTAMP_EPOCH
         || (ts - minTs) < 0
         || minLdt < VIntCoding.DELETION_TIME_EPOCH
-        || minLdt > Integer.MAX_VALUE
-        || maxLdt > Integer.MAX_VALUE
+        || minLdt > maxAllowedLdt
+        || maxLdt > maxAllowedLdt
         || (maxLdt - minLdt) > Integer.MAX_VALUE) {
       return null;
     }
@@ -341,7 +355,7 @@ public final class TrieMutationEncoder {
 
     int rowCountIncludingStatic = 0;
     int tombstoneCount = 0;
-    int dataSize = 0;
+    long dataSize = 0L;
     boolean hasContent = false;
 
     if (tpl.isPartitionLevelDelete()) {
@@ -374,7 +388,7 @@ public final class TrieMutationEncoder {
                 ckOss50, encodeLiveness(stats, ts, ttl, ttl > 0 ? nowBase + ttl : 0L)));
         wroteRegularRow = true;
         hasContent = true;
-        dataSize += 16;
+        dataSize += ttl > 0 ? 20 : 8;
       }
 
       for (int i = 0; i < tpl.columnBindings.size(); i++) {
@@ -424,7 +438,7 @@ public final class TrieMutationEncoder {
                 new OnDiskTrieImmediateWriter.Entry(
                     colPath, encodeTombstoneCell(stats, ts, nowBase)));
             tombstoneCount++;
-            dataSize += 12;
+            dataSize += 20;
             hasContent = true;
           }
           continue;
@@ -483,7 +497,7 @@ public final class TrieMutationEncoder {
               byte[] payload =
                   encodeLiveCell(stats, ts, ttl, ttl > 0 ? nowBase + ttl : 0L, ce.value);
               liveEntries.add(new OnDiskTrieImmediateWriter.Entry(fullCellPath, payload));
-              dataSize += payload.length;
+              dataSize += 20 + ce.value.remaining();
             }
           }
         } else {
@@ -501,11 +515,11 @@ public final class TrieMutationEncoder {
                 new OnDiskTrieImmediateWriter.Entry(
                     colPath, encodeTombstoneCell(stats, ts, nowBase)));
             tombstoneCount++;
-            dataSize += 12;
+            dataSize += 20;
           } else {
             byte[] payload = encodeLiveCell(stats, ts, ttl, ttl > 0 ? nowBase + ttl : 0L, val);
             liveEntries.add(new OnDiskTrieImmediateWriter.Entry(colPath, payload));
-            dataSize += payload.length;
+            dataSize += 20 + val.remaining();
           }
           hasContent = true;
         }
@@ -536,7 +550,7 @@ public final class TrieMutationEncoder {
     out.write(hasContent ? 0 : IS_EMPTY_FLAG);
     VIntCoding.writeUnsignedVInt32(rowCountIncludingStatic, out);
     VIntCoding.writeUnsignedVInt32(tombstoneCount, out);
-    VIntCoding.writeUnsignedVInt32(dataSize, out);
+    VIntCoding.writeUnsignedVInt32((int) Math.min(Integer.MAX_VALUE, dataSize), out);
 
     // SerializationHeader.serializer.serializeForMessaging(header, null, out, true)
     VIntCoding.writeUnsignedVInt(stats.minTimestamp - VIntCoding.TIMESTAMP_EPOCH, out);

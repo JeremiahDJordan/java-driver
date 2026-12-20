@@ -470,6 +470,7 @@ public final class TrieRows extends Result {
     private ByteBuffer[] currentPkComps;
     private final Map<Integer, ByteBuffer> staticSimpleCells = new HashMap<>();
     private final Map<Integer, List<ComplexCell>> staticComplexCells = new HashMap<>();
+    private final Map<Integer, ByteBuffer> staticComplexAssembled = new HashMap<>();
     private boolean partitionHadStaticData;
     private boolean partitionEmittedRegularRow;
     private boolean emittedStaticOnlyForCurrentPartition;
@@ -505,10 +506,6 @@ public final class TrieRows extends Result {
             return endOfData();
           }
           initSegment(trieRows.segments.get(segIdx++));
-          if (curSeg.segmentRowCount == 0) {
-            curSeg = null;
-            continue;
-          }
           if (curSeg.rowOrder != null) {
             decodeAllRowsOfCurrentSegment();
           }
@@ -572,6 +569,7 @@ public final class TrieRows extends Result {
       this.regularTrieToLayout = buildColMap(seg.regularTrieColIds, seg.regularLayoutColIds);
       this.staticSimpleCells.clear();
       this.staticComplexCells.clear();
+      this.staticComplexAssembled.clear();
       this.partitionHadStaticData = false;
       this.partitionEmittedRegularRow = false;
       this.emittedStaticOnlyForCurrentPartition = false;
@@ -676,6 +674,7 @@ public final class TrieRows extends Result {
                 ByteComparableCodec.unpackPartitionKey(rawPk, layout.partitionKeyTypes.size());
             staticSimpleCells.clear();
             staticComplexCells.clear();
+            staticComplexAssembled.clear();
             partitionHadStaticData = false;
             partitionEmittedRegularRow = false;
             emittedStaticOnlyForCurrentPartition = false;
@@ -861,8 +860,18 @@ public final class TrieRows extends Result {
               break;
             }
           case TrieLayoutDescriptor.SOURCE_STATIC_COMPLEX:
-            data.add(assembleComplex(slot, staticComplexCells.get(slot.index), definitions.get(i)));
-            break;
+            {
+              ByteBuffer cached = staticComplexAssembled.get(slot.index);
+              if (cached == null && staticComplexCells.containsKey(slot.index)) {
+                cached =
+                    assembleComplex(slot, staticComplexCells.get(slot.index), definitions.get(i));
+                if (cached != null) {
+                  staticComplexAssembled.put(slot.index, cached);
+                }
+              }
+              data.add(cached == null ? null : cached.asReadOnlyBuffer());
+              break;
+            }
           case TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE:
             {
               ByteBuffer bb = staticOnly ? null : rowSimpleCells.get(slot.index);
