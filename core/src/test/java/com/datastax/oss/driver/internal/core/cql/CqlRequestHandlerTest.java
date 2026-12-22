@@ -613,8 +613,8 @@ public class CqlRequestHandlerTest extends CqlRequestHandlerTestBase {
     live.add(new OnDiskTrieImmediateWriter.Entry(new byte[0], new byte[] {6}));
     live.add(new OnDiskTrieImmediateWriter.Entry(ckKey, new byte[] {8}));
     for (int col = 0; col < 2; col++) {
-      byte[] cell = ByteBuffer.allocate(7).put((byte) 9).put((byte) 0).put((byte) 0).array();
-      ByteBuffer.wrap(cell).putInt(3, col == 0 ? 10 : 100);
+      // A cell without flags.
+      byte[] cell = ByteBuffer.allocate(5).put((byte) 0x40).putInt(col == 0 ? 10 : 100).array();
       byte[] key = Arrays.copyOf(ckKey, ckKey.length + 1);
       key[ckKey.length] = ByteComparableCodec.encodeUnsignedVarInt(col)[0];
       live.add(new OnDiskTrieImmediateWriter.Entry(key, cell));

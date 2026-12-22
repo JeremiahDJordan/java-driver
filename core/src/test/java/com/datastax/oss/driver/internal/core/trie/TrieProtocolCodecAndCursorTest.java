@@ -823,7 +823,7 @@ public class TrieProtocolCodecAndCursorTest {
           ByteComparableCodec.encodeClustering(
               layout.clusteringComponents,
               Collections.singletonList(ByteBuffer.allocate(4).putInt(0, ck)));
-      entries.add(new OnDiskTrieImmediateWriter.Entry(ckKey, new byte[] {4, 0, 0}));
+      entries.add(new OnDiskTrieImmediateWriter.Entry(ckKey, new byte[] {0x20}));
     }
     entries.sort((a, b) -> compareUnsigned(a.key, b.key));
     byte[] trieBytes =
@@ -870,7 +870,7 @@ public class TrieProtocolCodecAndCursorTest {
   public void should_accept_partition_data_with_extra_payload() {
     TrieLayoutDescriptor layout = keyAndValueLayout(false);
     byte[] partitionData = new byte[100];
-    Arrays.fill(partitionData, (byte) 9);
+    Arrays.fill(partitionData, (byte) 0x40);
     partitionData[0] = 10;
 
     List<OnDiskTrieImmediateWriter.Entry> single = new ArrayList<>();
@@ -1029,14 +1029,17 @@ public class TrieProtocolCodecAndCursorTest {
     byte[] mapKey = ByteComparableCodec.encodeCellPath(TEXT_TYPE, ByteBuffer.wrap(utf8("key")));
     byte[] field1 =
         ByteComparableCodec.encodeCellPath(smallint, ByteBuffer.allocate(2).putShort(0, (short) 1));
-    // flags = expiring, tsDelta = 200 and ldtDelta = 300 in two bytes, ttlDelta = 5
-    byte[] expiring = {9, 2, (byte) 0x80, (byte) 200, (byte) 0x81, 0x2C, 5, 'x', 'y'};
+    // An expiring cell with tsDelta = 200 and ldtDelta = 300 in two bytes, ttlDelta = 5
+    byte[] expiring = {0x46, (byte) 0x80, (byte) 200, (byte) 0x81, 0x2C, 5, 'x', 'y'};
+    // An expiring cell with the times of the segment
+    byte[] expiringAtMinimum = {0x42, 'x', 'y'};
     List<OnDiskTrieImmediateWriter.Entry> live =
         Arrays.asList(
             new OnDiskTrieImmediateWriter.Entry(new byte[0], new byte[] {6}),
             new OnDiskTrieImmediateWriter.Entry(row1, new byte[] {8}),
             new OnDiskTrieImmediateWriter.Entry(concat(concat(row1, map), mapKey), expiring),
-            new OnDiskTrieImmediateWriter.Entry(concat(concat(row1, udt), field1), expiring),
+            new OnDiskTrieImmediateWriter.Entry(
+                concat(concat(row1, udt), field1), expiringAtMinimum),
             new OnDiskTrieImmediateWriter.Entry(row2, new byte[] {8}));
     List<Row> rows =
         decodeRows(
@@ -1429,10 +1432,8 @@ public class TrieProtocolCodecAndCursorTest {
   }
 
   private static byte[] cellPayload(byte[] value) {
-    ByteArrayOutputStream out = new ByteArrayOutputStream(3 + value.length);
-    out.write(9); // TYPE_CELL
-    out.write(0); // flags = live non-expiring
-    out.write(0); // tsDelta = 0
+    ByteArrayOutputStream out = new ByteArrayOutputStream(1 + value.length);
+    out.write(0x40); // TYPE_CELL without flags
     out.write(value, 0, value.length);
     return out.toByteArray();
   }

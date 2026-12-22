@@ -70,15 +70,21 @@ public final class TrieRows extends Result {
 
   private static final int[] NO_IDS = new int[0];
 
-  private static final int TYPE_LIVENESS = 4;
   private static final int TYPE_COMPLEX_MARKER = 5;
   private static final int TYPE_PARTITION_MARKER = 6;
   private static final int TYPE_EMPTY_LIVENESS = 8;
-  private static final int TYPE_CELL = 9;
   private static final int TYPE_PARTITION_DATA = 10;
 
-  private static final int CELL_IS_DELETED = 0x01;
-  private static final int CELL_IS_EXPIRING = 0x02;
+  // The types that have flags in the bits below them.
+  private static final int TYPE_LIVENESS = 0x20;
+  private static final int TYPE_CELL = 0x40;
+  private static final int FLAGS_MASK = 0x1F;
+
+  private static final int FLAG_IS_DELETED = 0x01;
+  private static final int FLAG_IS_EXPIRING = 0x02;
+
+  /** The timestamp delta follows, and those of the expiration time and the TTL if expiring. */
+  private static final int FLAG_HAS_TIMES = 0x04;
 
   public static final class Segment {
     public final byte segmentFlags;
@@ -761,7 +767,7 @@ public final class TrieRows extends Result {
                   seg.liveTrieBytes, rootPos, ByteComparableCodec.EXCLUDED, false);
           if (staticCursor != null) {
             while (staticCursor.nextPayload()) {
-              if (payloadTag(staticCursor) == TYPE_CELL) {
+              if (payloadType(staticCursor) == TYPE_CELL) {
                 recordStaticCell(staticCursor, 0);
               }
             }
@@ -834,8 +840,9 @@ public final class TrieRows extends Result {
       return columns;
     }
 
-    private static int payloadTag(OnDiskTrieCursor cursor) {
-      return cursor.backingBuffer()[cursor.payloadStart()] & 0xFF;
+    private static int payloadType(OnDiskTrieCursor cursor) {
+      int first = cursor.backingBuffer()[cursor.payloadStart()] & 0xFF;
+      return first <= FLAGS_MASK ? first : first & ~FLAGS_MASK;
     }
 
     private void advance() {
@@ -853,8 +860,8 @@ public final class TrieRows extends Result {
 
     private Row nextRowInCurrentSegment() {
       while (hasPendingEntry) {
-        int tag = payloadTag(cursor);
-        if (tag == TYPE_PARTITION_MARKER || tag == TYPE_PARTITION_DATA) {
+        int type = payloadType(cursor);
+        if (type == TYPE_PARTITION_MARKER || type == TYPE_PARTITION_DATA) {
           if (!curSeg.isSinglePartition()) {
             // Emit a pending static-only partition before switching to the next partition.
             if (hasPendingStaticOnlyRow()) {
@@ -868,7 +875,7 @@ public final class TrieRows extends Result {
                 pathReader.pos());
           }
           advance();
-        } else if (tag == TYPE_LIVENESS || tag == TYPE_EMPTY_LIVENESS) {
+        } else if (type == TYPE_LIVENESS || type == TYPE_EMPTY_LIVENESS) {
           int rowStart = partitionKeyEnd;
           if (rowStart < 0) {
             throw new IllegalArgumentException("TRIE_ROWS row outside of a partition");
@@ -894,7 +901,7 @@ public final class TrieRows extends Result {
       boolean skipStatic = curSeg.isReversed();
       advance();
       while (hasPendingEntry && cursor.sharedLength() >= prefixEnd) {
-        if (payloadTag(cursor) == TYPE_CELL) {
+        if (payloadType(cursor) == TYPE_CELL) {
           if (skipStatic) {
             partitionHadStaticData = true;
           } else {
@@ -922,7 +929,7 @@ public final class TrieRows extends Result {
       long[] cells = new long[regularColumns.ids.length];
       advance();
       while (hasPendingEntry && cursor.sharedLength() >= prefixEnd) {
-        if (payloadTag(cursor) == TYPE_CELL) {
+        if (payloadType(cursor) == TYPE_CELL) {
           recordCell(cursor, prefixEnd, regularColumns, cells, rowComplexCells);
         }
         advance();
@@ -951,19 +958,18 @@ public final class TrieRows extends Result {
 
       // Decode cell header to find the value.
       byte[] buf = cursor.backingBuffer();
-      int pos = cursor.payloadStart() + 1;
-      int end = cursor.payloadStart() + cursor.payloadLength();
-      if (pos >= end) {
-        throw new IllegalArgumentException("Truncated cell in TRIE_ROWS");
-      }
+      int pos = cursor.payloadStart();
+      int end = pos + cursor.payloadLength();
       int flags = buf[pos++];
-      if ((flags & CELL_IS_DELETED) != 0) {
+      if ((flags & FLAG_IS_DELETED) != 0) {
         return; // live trie contains only live cells, guard defensively
       }
-      pos = VIntCoding.skipUnsignedVInt(buf, pos, end); // tsDelta
-      if ((flags & CELL_IS_EXPIRING) != 0) {
-        pos = VIntCoding.skipUnsignedVInt(buf, pos, end); // ldtDelta
-        pos = VIntCoding.skipUnsignedVInt(buf, pos, end); // ttlDelta
+      if ((flags & FLAG_HAS_TIMES) != 0) {
+        pos = VIntCoding.skipUnsignedVInt(buf, pos, end); // tsDelta
+        if ((flags & FLAG_IS_EXPIRING) != 0) {
+          pos = VIntCoding.skipUnsignedVInt(buf, pos, end); // ldtDelta
+          pos = VIntCoding.skipUnsignedVInt(buf, pos, end); // ttlDelta
+        }
       }
       long value = ((long) pos << 32) | (end - pos);
 
