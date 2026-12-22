@@ -101,6 +101,35 @@ public final class ByteComparableCodec {
       return reversed ? (b ^ 0xFF) : b;
     }
 
+    /**
+     * Reads escaped bytes that contain no zero, or returns null without moving if they have one or
+     * are truncated.
+     */
+    private byte[] nextWithoutZeros() {
+      byte escape = (byte) (reversed ? ESCAPE ^ 0xFF : ESCAPE);
+      int i = pos;
+      while (i < end && buf[i] != escape) {
+        i++;
+      }
+      if (i == end) {
+        return null;
+      }
+      if (i + 1 < end) {
+        int next = (buf[i + 1] & 0xFF) ^ (reversed ? 0xFF : 0);
+        if (next == ESCAPED_0_CONT || next == ESCAPED_0_DONE) {
+          return null;
+        }
+      }
+      byte[] out = Arrays.copyOfRange(buf, pos, i);
+      if (reversed) {
+        for (int k = 0; k < out.length; k++) {
+          out[k] ^= (byte) 0xFF;
+        }
+      }
+      pos = i + 1;
+      return out;
+    }
+
     public boolean isReversed() {
       return reversed;
     }
@@ -252,6 +281,10 @@ public final class ByteComparableCodec {
   }
 
   public static byte[] decodeEscapedBytes(Peekable in) {
+    byte[] plain = in.nextWithoutZeros();
+    if (plain != null) {
+      return plain;
+    }
     ByteArrayOutputStream out = new ByteArrayOutputStream(16);
     while (true) {
       int b = in.next();
