@@ -84,6 +84,21 @@ public class SegmentToFrameDecoderTest {
     assertThat(frame.message).isInstanceOf(AuthResponse.class);
   }
 
+  @Test
+  public void should_release_partial_sequence_of_slices_when_channel_closes() {
+    UnpooledByteBufAllocator allocator = new UnpooledByteBufAllocator(true);
+    channel.config().setAllocator(allocator);
+    ByteBuf encodedFrame =
+        encodeFrame(new AuthResponse(Bytes.fromHexString("0x" + Strings.repeat("aa", 1011))));
+    ByteBuf payload = allocator.directBuffer().writeBytes(encodedFrame, 100);
+    channel.writeInbound(new Segment<>(payload, false));
+    assertThat(allocator.metric().usedDirectMemory()).isPositive();
+
+    channel.close();
+
+    assertThat(allocator.metric().usedDirectMemory()).isZero();
+  }
+
   private static ByteBuf encodeFrame(Message message) {
     Frame frame =
         Frame.forResponse(
