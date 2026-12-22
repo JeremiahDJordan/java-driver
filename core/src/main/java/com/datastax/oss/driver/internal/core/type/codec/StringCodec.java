@@ -32,17 +32,20 @@ import java.nio.charset.Charset;
 import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CharsetEncoder;
 import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import net.jcip.annotations.ThreadSafe;
 
 @ThreadSafe
 public class StringCodec implements TypeCodec<String> {
 
   private final DataType cqlType;
+  private final Charset charset;
   private final FastThreadLocal<CharsetEncoder> charsetEncoder;
   private final FastThreadLocal<CharsetDecoder> charsetDecoder;
 
   public StringCodec(@NonNull DataType cqlType, @NonNull Charset charset) {
     this.cqlType = cqlType;
+    this.charset = charset;
     charsetEncoder =
         new FastThreadLocal<CharsetEncoder>() {
           @Override
@@ -108,6 +111,18 @@ public class StringCodec implements TypeCodec<String> {
     } else if (bytes.remaining() == 0) {
       return "";
     } else {
+      if (bytes.hasArray()
+          && (charset == StandardCharsets.UTF_8 || charset == StandardCharsets.US_ASCII)) {
+        // new String() avoids CharsetDecoder overhead, but replaces malformed input with U+FFFD
+        // for UTF-8 and US-ASCII (other charsets may use a different replacement). Fall back to
+        // CharsetDecoder on U+FFFD to distinguish a literal U+FFFD from malformed input.
+        String value =
+            new String(
+                bytes.array(), bytes.arrayOffset() + bytes.position(), bytes.remaining(), charset);
+        if (value.indexOf('\uFFFD') < 0) {
+          return value;
+        }
+      }
       try {
         return charsetDecoder.get().decode(bytes.duplicate()).toString();
       } catch (CharacterCodingException e) {

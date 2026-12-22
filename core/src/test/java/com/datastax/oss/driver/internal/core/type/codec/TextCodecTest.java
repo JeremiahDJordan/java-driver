@@ -18,9 +18,19 @@
 package com.datastax.oss.driver.internal.core.type.codec;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.datastax.oss.driver.api.core.ProtocolVersion;
+import com.datastax.oss.driver.api.core.type.DataTypes;
 import com.datastax.oss.driver.api.core.type.codec.TypeCodecs;
 import com.datastax.oss.driver.api.core.type.reflect.GenericType;
+import com.datastax.oss.protocol.internal.util.Bytes;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CharsetEncoder;
+import java.nio.charset.StandardCharsets;
 import org.junit.Test;
 
 public class TextCodecTest extends CodecTestBase<String> {
@@ -41,6 +51,59 @@ public class TextCodecTest extends CodecTestBase<String> {
     assertThat(decode("0x68656c6c6f")).isEqualTo("hello");
     assertThat(decode("0x")).isEmpty();
     assertThat(decode(null)).isNull();
+  }
+
+  @Test
+  public void should_decode_replacement_character() {
+    assertThat(decode("0x61efbfbd62")).isEqualTo("a\ufffdb");
+  }
+
+  @Test
+  public void should_decode_part_of_array() {
+    ByteBuffer bytes = Bytes.fromHexString("0xffff68656c6c6fff");
+    bytes.position(1);
+    ByteBuffer slice = bytes.slice();
+    slice.position(1).limit(6);
+    assertThat(slice.arrayOffset()).isEqualTo(1);
+    assertThat(codec.decode(slice, ProtocolVersion.DEFAULT)).isEqualTo("hello");
+    assertThat(slice.position()).isEqualTo(1);
+    assertThat(slice.limit()).isEqualTo(6);
+  }
+
+  @Test
+  public void should_fail_to_decode_malformed_input() {
+    // Invalid byte, truncated sequence, overlong encoding, and encoded surrogate
+    for (String malformed : new String[] {"0x61ff62", "0x61e4b8", "0xc080", "0xeda080"}) {
+      assertThatThrownBy(() -> decode(malformed))
+          .as(malformed)
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasCauseInstanceOf(CharacterCodingException.class);
+    }
+  }
+
+  @Test
+  public void should_fail_to_decode_malformed_input_with_custom_replacement() {
+    Charset charset =
+        new Charset("X-CUSTOM-REPLACEMENT", null) {
+          @Override
+          public boolean contains(Charset other) {
+            return StandardCharsets.UTF_8.contains(other);
+          }
+
+          @Override
+          public CharsetDecoder newDecoder() {
+            return StandardCharsets.UTF_8.newDecoder().replaceWith("?");
+          }
+
+          @Override
+          public CharsetEncoder newEncoder() {
+            return StandardCharsets.UTF_8.newEncoder();
+          }
+        };
+    codec = new StringCodec(DataTypes.TEXT, charset);
+    assertThatThrownBy(() -> decode("0x61ff62"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasCauseInstanceOf(CharacterCodingException.class);
   }
 
   @Test
