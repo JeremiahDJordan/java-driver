@@ -866,6 +866,267 @@ public class TrieProtocolCodecAndCursorTest {
     assertThat(s0).isNotSameAs(s1);
   }
 
+  @Test
+  public void should_accept_partition_data_with_extra_payload() {
+    TrieLayoutDescriptor layout = keyAndValueLayout(false);
+    byte[] partitionData = new byte[100];
+    Arrays.fill(partitionData, (byte) 9);
+    partitionData[0] = 10;
+
+    List<OnDiskTrieImmediateWriter.Entry> single = new ArrayList<>();
+    single.add(new OnDiskTrieImmediateWriter.Entry(new byte[0], partitionData));
+    addRow(single, layout, new byte[0], "a", "v1");
+    assertThat(
+            readRows(
+                layout,
+                TrieRows.SEGMENT_FLAG_SINGLE_PARTITION,
+                1,
+                ByteBuffer.wrap(utf8("k")),
+                single))
+        .containsExactly("k a v1");
+
+    List<OnDiskTrieImmediateWriter.Entry> multi = new ArrayList<>();
+    List<String> expected = new ArrayList<>();
+    List<byte[]> keys = new ArrayList<>();
+    for (String pk : Arrays.asList("k1", "k2")) {
+      byte[] key = ByteComparableCodec.encodeMurmur3DecoratedKey(ByteBuffer.wrap(utf8(pk)));
+      multi.add(new OnDiskTrieImmediateWriter.Entry(key, partitionData));
+      addRow(multi, layout, key, "a", pk + "-v1");
+      addRow(multi, layout, key, "b", pk + "-v2");
+      keys.add(key);
+      int at = compareUnsigned(keys.get(0), key) <= 0 ? expected.size() : 0;
+      expected.addAll(at, Arrays.asList(pk + " a " + pk + "-v1", pk + " b " + pk + "-v2"));
+    }
+    assertThat(readRows(layout, (byte) 0, 4, null, multi)).isEqualTo(expected);
+  }
+
+  @Test
+  public void should_decode_clusterings_that_extend_the_previous_one_with_zeros() {
+    for (boolean descending : new boolean[] {false, true}) {
+      TrieLayoutDescriptor layout = keyAndValueLayout(descending);
+      List<String> clusterings =
+          Arrays.asList("", "\0", "\0\0", "\0a", "a", "a\0", "a\0\0", "a\0b", "ab");
+      List<OnDiskTrieImmediateWriter.Entry> live = new ArrayList<>();
+      live.add(new OnDiskTrieImmediateWriter.Entry(new byte[0], new byte[] {6}));
+      List<String> expected = new ArrayList<>();
+      for (String ck : clusterings) {
+        addRow(live, layout, new byte[0], ck, "v" + ck);
+        expected.add("k " + ck + " v" + ck);
+      }
+      if (descending) {
+        Collections.reverse(expected);
+      }
+      ByteBuffer key = ByteBuffer.wrap(utf8("k"));
+      byte flags = TrieRows.SEGMENT_FLAG_SINGLE_PARTITION;
+      assertThat(readRows(layout, flags, expected.size(), key, live)).isEqualTo(expected);
+
+      Collections.reverse(expected);
+      flags |= TrieRows.SEGMENT_FLAG_REVERSED;
+      assertThat(readRows(layout, flags, expected.size(), key, live)).isEqualTo(expected);
+    }
+  }
+
+  @Test
+  public void should_reuse_leading_clustering_components_and_keep_rows_independent() {
+    TrieLayoutDescriptor.ClusteringComponent text =
+        new TrieLayoutDescriptor.ClusteringComponent(TEXT_TYPE, false);
+    TrieLayoutDescriptor layout =
+        new TrieLayoutDescriptor(
+            TrieLayoutDescriptor.PARTITIONER_MURMUR3,
+            Collections.singletonList(TEXT_TYPE),
+            Arrays.asList(text, text),
+            Arrays.asList(
+                slot(TrieLayoutDescriptor.SOURCE_CK_COMP, 0),
+                slot(TrieLayoutDescriptor.SOURCE_CK_COMP, 1),
+                slot(TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE, -1)));
+    String[][] clusterings = {
+      {"a", "w"}, {"a", "x"}, {"a", "y"}, {"a\0", "x"}, {"a\0b", "x"}, {"b", null}
+    };
+    List<OnDiskTrieImmediateWriter.Entry> live = new ArrayList<>();
+    live.add(new OnDiskTrieImmediateWriter.Entry(new byte[0], new byte[] {6}));
+    for (String[] ck : clusterings) {
+      byte[] rowKey =
+          ByteComparableCodec.encodeClustering(
+              layout.clusteringComponents,
+              Arrays.asList(
+                  ByteBuffer.wrap(utf8(ck[0])),
+                  ck[1] == null ? null : ByteBuffer.wrap(utf8(ck[1]))));
+      live.add(new OnDiskTrieImmediateWriter.Entry(rowKey, new byte[] {8}));
+      if (ck[1] != null) {
+        live.add(
+            new OnDiskTrieImmediateWriter.Entry(
+                concat(rowKey, ByteComparableCodec.encodeUnsignedVarInt(0)),
+                cellPayload(utf8(ck[0] + ck[1]))));
+      }
+    }
+    List<Row> rows =
+        decodeRows(
+            layout,
+            TrieRows.SEGMENT_FLAG_SINGLE_PARTITION,
+            clusterings.length,
+            ByteBuffer.wrap(utf8("k")),
+            live);
+
+    // Consuming the buffers of some rows leaves the others unread.
+    for (int row = 0; row < rows.size(); row += 2) {
+      for (int i = 0; i < 3; i++) {
+        ByteBuffer bytes = rows.get(row).getBytesUnsafe(i);
+        if (bytes != null) {
+          assertThat(bytes.isReadOnly()).isTrue();
+          bytes.position(bytes.limit());
+        }
+      }
+    }
+    for (int i = 1; i < clusterings.length; i += 2) {
+      Row row = rows.get(i);
+      String second = clusterings[i][1];
+      assertThat(text(row.getBytesUnsafe(0))).isEqualTo(clusterings[i][0]);
+      if (second == null) {
+        assertThat(row.getBytesUnsafe(1)).isNull();
+        assertThat(row.getBytesUnsafe(2)).isNull();
+      } else {
+        assertThat(text(row.getBytesUnsafe(1))).isEqualTo(second);
+        assertThat(text(row.getBytesUnsafe(2))).isEqualTo(clusterings[i][0] + second);
+      }
+    }
+  }
+
+  @Test
+  public void should_read_map_and_udt_with_expiring_cells() {
+    RawType smallint = RawType.PRIMITIVES.get(ProtocolConstants.DataType.SMALLINT);
+    TrieLayoutDescriptor layout =
+        new TrieLayoutDescriptor(
+            TrieLayoutDescriptor.PARTITIONER_MURMUR3,
+            Collections.singletonList(TEXT_TYPE),
+            Collections.singletonList(
+                new TrieLayoutDescriptor.ClusteringComponent(TEXT_TYPE, false)),
+            Arrays.asList(
+                new TrieLayoutDescriptor.ProjectionSlot(
+                    TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX,
+                    -1,
+                    TrieLayoutDescriptor.COMPLEX_MAP,
+                    TEXT_TYPE),
+                new TrieLayoutDescriptor.ProjectionSlot(
+                    TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX,
+                    -1,
+                    TrieLayoutDescriptor.COMPLEX_UDT,
+                    smallint)));
+    byte[] row1 = clusteringKey(layout, "a");
+    byte[] row2 = clusteringKey(layout, "b");
+    byte[] map = ByteComparableCodec.encodeUnsignedVarInt(0);
+    byte[] udt = ByteComparableCodec.encodeUnsignedVarInt(1);
+    byte[] mapKey = ByteComparableCodec.encodeCellPath(TEXT_TYPE, ByteBuffer.wrap(utf8("key")));
+    byte[] field1 =
+        ByteComparableCodec.encodeCellPath(smallint, ByteBuffer.allocate(2).putShort(0, (short) 1));
+    // flags = expiring, tsDelta = 200 and ldtDelta = 300 in two bytes, ttlDelta = 5
+    byte[] expiring = {9, 2, (byte) 0x80, (byte) 200, (byte) 0x81, 0x2C, 5, 'x', 'y'};
+    List<OnDiskTrieImmediateWriter.Entry> live =
+        Arrays.asList(
+            new OnDiskTrieImmediateWriter.Entry(new byte[0], new byte[] {6}),
+            new OnDiskTrieImmediateWriter.Entry(row1, new byte[] {8}),
+            new OnDiskTrieImmediateWriter.Entry(concat(concat(row1, map), mapKey), expiring),
+            new OnDiskTrieImmediateWriter.Entry(concat(concat(row1, udt), field1), expiring),
+            new OnDiskTrieImmediateWriter.Entry(row2, new byte[] {8}));
+    List<Row> rows =
+        decodeRows(
+            layout, TrieRows.SEGMENT_FLAG_SINGLE_PARTITION, 2, ByteBuffer.wrap(utf8("k")), live);
+    assertThat(rows.get(0).getBytesUnsafe(0))
+        .isEqualTo(
+            ByteBuffer.wrap(
+                new byte[] {0, 0, 0, 1, 0, 0, 0, 3, 'k', 'e', 'y', 0, 0, 0, 2, 'x', 'y'}));
+    assertThat(rows.get(0).getBytesUnsafe(1))
+        .isEqualTo(ByteBuffer.wrap(new byte[] {-1, -1, -1, -1, 0, 0, 0, 2, 'x', 'y'}));
+    assertThat(rows.get(1).getBytesUnsafe(0)).isNull();
+    assertThat(rows.get(1).getBytesUnsafe(1)).isNull();
+  }
+
+  /** Layout of {@code SELECT pk, ck, v} over {@code (pk text, ck text, v text)}. */
+  private static TrieLayoutDescriptor keyAndValueLayout(boolean descending) {
+    return new TrieLayoutDescriptor(
+        TrieLayoutDescriptor.PARTITIONER_MURMUR3,
+        Collections.singletonList(TEXT_TYPE),
+        Collections.singletonList(
+            new TrieLayoutDescriptor.ClusteringComponent(TEXT_TYPE, descending)),
+        Arrays.asList(
+            slot(TrieLayoutDescriptor.SOURCE_PK_COMP, 0),
+            slot(TrieLayoutDescriptor.SOURCE_CK_COMP, 0),
+            slot(TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE, -1)));
+  }
+
+  private static byte[] clusteringKey(TrieLayoutDescriptor layout, String ck) {
+    return ByteComparableCodec.encodeClustering(
+        layout.clusteringComponents, Collections.singletonList(ByteBuffer.wrap(utf8(ck))));
+  }
+
+  private static void addRow(
+      List<OnDiskTrieImmediateWriter.Entry> live,
+      TrieLayoutDescriptor layout,
+      byte[] partitionPrefix,
+      String ck,
+      String v) {
+    byte[] rowKey = concat(partitionPrefix, clusteringKey(layout, ck));
+    live.add(new OnDiskTrieImmediateWriter.Entry(rowKey, new byte[] {8}));
+    live.add(
+        new OnDiskTrieImmediateWriter.Entry(
+            concat(rowKey, ByteComparableCodec.encodeUnsignedVarInt(0)), cellPayload(utf8(v))));
+  }
+
+  /** Iterates over all rows of a segment before any of them is read. */
+  private static List<Row> decodeRows(
+      TrieLayoutDescriptor layout,
+      byte flags,
+      int rowCount,
+      ByteBuffer partitionKey,
+      List<OnDiskTrieImmediateWriter.Entry> live) {
+    List<ColumnSpec> specs = new ArrayList<>();
+    List<ColumnDefinition> defs = new ArrayList<>();
+    for (int i = 0; i < layout.projectionSlots.size(); i++) {
+      specs.add(new ColumnSpec("ks", "t", "c" + i, i, TEXT_TYPE));
+      defs.add(new DefaultColumnDefinition(specs.get(i), null));
+    }
+    TrieRows.Segment segment =
+        new TrieRows.Segment(
+            flags,
+            rowCount,
+            partitionKey,
+            OnDiskTrieImmediateWriter.writeDeletionAware(live, null),
+            null);
+    TrieRows trieRows =
+        roundTrip(
+            new TrieRows(
+                new RowsMetadata(specs, null, null, null),
+                layout,
+                Collections.singletonList(segment)));
+    List<Row> rows = new ArrayList<>();
+    trieRows
+        .rowIterator(trieRows.layout, DefaultColumnDefinitions.valueOf(defs), null)
+        .forEachRemaining(rows::add);
+    return rows;
+  }
+
+  /** Returns the text columns of each row, separated by spaces. */
+  private static List<String> readRows(
+      TrieLayoutDescriptor layout,
+      byte flags,
+      int rowCount,
+      ByteBuffer partitionKey,
+      List<OnDiskTrieImmediateWriter.Entry> live) {
+    List<String> result = new ArrayList<>();
+    for (Row row : decodeRows(layout, flags, rowCount, partitionKey, live)) {
+      result.add(
+          text(row.getBytesUnsafe(0))
+              + " "
+              + text(row.getBytesUnsafe(1))
+              + " "
+              + text(row.getBytesUnsafe(2)));
+    }
+    return result;
+  }
+
+  private static byte[] utf8(String value) {
+    return value.getBytes(StandardCharsets.UTF_8);
+  }
+
   /**
    * Multi-partition Top-K segment over {@code (pk int PRIMARY KEY, title text, embedding
    * vector<float, dims>)}, whose rows are emitted in {@code pksInScoreOrder}.
