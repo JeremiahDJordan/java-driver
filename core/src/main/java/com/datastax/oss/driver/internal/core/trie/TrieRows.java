@@ -83,7 +83,10 @@ public final class TrieRows extends Result {
   private static final int FLAG_IS_DELETED = 0x01;
   private static final int FLAG_IS_EXPIRING = 0x02;
 
-  /** The timestamp delta follows, and those of the expiration time and the TTL if expiring. */
+  /**
+   * The timestamp delta follows, and those of the expiration time and the TTL if expiring. Without
+   * this flag the value follows, whether the cell has the times of its row or of the segment.
+   */
   private static final int FLAG_HAS_TIMES = 0x04;
 
   public static final class Segment {

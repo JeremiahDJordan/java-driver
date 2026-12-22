@@ -1054,6 +1054,39 @@ public class TrieProtocolCodecAndCursorTest {
     assertThat(rows.get(1).getBytesUnsafe(1)).isNull();
   }
 
+  @Test
+  public void should_read_cells_with_the_times_of_their_row() {
+    TrieLayoutDescriptor layout = keyAndValueLayout(false);
+    byte[] column = ByteComparableCodec.encodeUnsignedVarInt(0);
+    // Rows with a timestamp delta of 200, and one that also has an expiration time and a TTL.
+    byte[] liveness = {0x24, (byte) 0x80, (byte) 200};
+    byte[] expiringLiveness = {0x26, (byte) 0x80, (byte) 200, (byte) 0x81, 0x2C, 5};
+    // A row without a liveness that only holds the times of its cells.
+    byte[] cellTimes = {0x25, (byte) 0x80, (byte) 200};
+    List<OnDiskTrieImmediateWriter.Entry> live = new ArrayList<>();
+    live.add(new OnDiskTrieImmediateWriter.Entry(new byte[0], new byte[] {6}));
+    byte[][] rowPayloads = {liveness, expiringLiveness, cellTimes, liveness};
+    // The last cell is deleted, and followed by its own deletion time.
+    byte[][] cells = {{0x48, 'v'}, {0x4A, 'v'}, {0x48, 'v'}, {0x49, 3}};
+    for (int i = 0; i < cells.length; i++) {
+      byte[] row = clusteringKey(layout, "row" + i);
+      live.add(new OnDiskTrieImmediateWriter.Entry(row, rowPayloads[i]));
+      live.add(new OnDiskTrieImmediateWriter.Entry(concat(row, column), cells[i]));
+    }
+    List<Row> rows =
+        decodeRows(
+            layout,
+            TrieRows.SEGMENT_FLAG_SINGLE_PARTITION,
+            cells.length,
+            ByteBuffer.wrap(utf8("k")),
+            live);
+    for (int i = 0; i < cells.length; i++) {
+      assertThat(rows.get(i).getBytesUnsafe(1)).isEqualTo(ByteBuffer.wrap(utf8("row" + i)));
+      assertThat(rows.get(i).getBytesUnsafe(2))
+          .isEqualTo(i < 3 ? ByteBuffer.wrap(utf8("v")) : null);
+    }
+  }
+
   /** Layout of {@code SELECT pk, ck, v} over {@code (pk text, ck text, v text)}. */
   private static TrieLayoutDescriptor keyAndValueLayout(boolean descending) {
     return new TrieLayoutDescriptor(
