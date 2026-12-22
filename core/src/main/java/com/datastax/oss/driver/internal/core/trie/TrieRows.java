@@ -31,14 +31,12 @@ import com.datastax.oss.protocol.internal.response.Result;
 import com.datastax.oss.protocol.internal.response.result.RawType;
 import com.datastax.oss.protocol.internal.response.result.RowsMetadata;
 import io.netty.buffer.ByteBuf;
-import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Native-protocol {@code RESULT} message of kind {@code TRIE_ROWS (0x40)}, carrying one or more
@@ -244,8 +242,7 @@ public final class TrieRows extends Result {
 
   /**
    * Returns a lazy {@link CountingIterator} yielding immutable {@link DefaultRow} instances backed
-   * by zero-copy {@link ByteBuffer#wrap(byte[], int, int)} slices into each segment's owned {@code
-   * liveTrieBytes}.
+   * by zero-copy read-only slices of each segment's owned {@code liveTrieBytes}.
    *
    * @param layout the layout of this response: {@link #layout}, or the cached one if it is null.
    */
@@ -524,32 +521,124 @@ public final class TrieRows extends Result {
     private int rowOrderPos;
     private OnDiskTrieCursor cursor;
     private boolean hasPendingEntry;
-    // Trie column id feeding each projection slot of the current segment, or -1.
-    private final int[] slotTrieColIds;
-    // First projection slot fed by each static / regular trie column id of the current segment.
-    private final Map<Integer, Integer> staticTrieToSlot = new HashMap<>();
-    private final Map<Integer, Integer> regularTrieToSlot = new HashMap<>();
+    private final ByteComparableCodec.Peekable pathReader =
+        new ByteComparableCodec.Peekable(new byte[0], 0, 0);
 
-    // Current partition state, keyed by trie column id
+    // Trie columns of the current segment that feed projection slots, and for each slot the index
+    // of its column in them, or -1.
+    private MappedColumns staticColumns;
+    private MappedColumns regularColumns;
+    private int[] slotColumns;
+    private final boolean hasRegularComplexSlots;
+
+    // Current partition state. partitionKeyEnd is the length of the partition key in the cursor's
+    // path, or -1 outside of a partition.
+    private int partitionKeyEnd;
     private ByteBuffer[] currentPkComps;
-    private final Map<Integer, ByteBuffer> staticSimpleCells = new HashMap<>();
-    private final Map<Integer, List<ComplexCell>> staticComplexCells = new HashMap<>();
-    private final Map<Integer, ByteBuffer> staticComplexAssembled = new HashMap<>();
+    private long[] staticCells;
+    private List<ComplexCell>[] staticComplexCells;
+    // Values of the partition key and static slots, shared by the rows of the partition; null when
+    // they have to be built again.
+    private ByteBuffer[] partitionValues;
     private boolean partitionHadStaticData;
     private boolean partitionEmittedRegularRow;
     private boolean emittedStaticOnlyForCurrentPartition;
 
-    // Reusable buffers for current regular row
-    private final Map<Integer, ByteBuffer> rowSimpleCells = new HashMap<>();
-    private final Map<Integer, List<ComplexCell>> rowComplexCells = new HashMap<>();
+    // Clustering of the last regular row, the path position where each component ends, and how many
+    // leading components the cursor's path still has.
+    private ByteBuffer[] clustering;
+    private final int[] clusteringEnds;
+    private int sharedComponents;
+
+    private List<ComplexCell>[] rowComplexCells;
+
+    /** The trie columns of one kind that feed projection slots, by ascending id. */
+    private static final class MappedColumns {
+      final int[] ids;
+      final RawType[] cellPathTypes;
+
+      MappedColumns(int[] trieColIds) {
+        int[] sorted = trieColIds.clone();
+        Arrays.sort(sorted);
+        int count = 0;
+        for (int i = 0; i < sorted.length; i++) {
+          if (i == 0 || sorted[i] != sorted[i - 1]) {
+            sorted[count++] = sorted[i];
+          }
+        }
+        this.ids = count == sorted.length ? sorted : Arrays.copyOf(sorted, count);
+        this.cellPathTypes = new RawType[count];
+      }
+
+      /** Returns the index of a trie column id, or a negative value if no slot uses it. */
+      int indexOf(int id) {
+        return id >= 0 && id < ids.length && ids[id] == id ? id : Arrays.binarySearch(ids, id);
+      }
+    }
 
     private static final class ComplexCell {
       final ByteBuffer path;
-      final ByteBuffer value;
+      final long value;
 
-      ComplexCell(ByteBuffer path, ByteBuffer value) {
+      ComplexCell(ByteBuffer path, long value) {
         this.path = path;
         this.value = value;
+      }
+    }
+
+    /** The values of one row. The buffer of a simple regular cell is created when it is read. */
+    private static final class RowValues extends AbstractList<ByteBuffer> {
+      private final TrieLayoutDescriptor layout;
+      private final int[] slotColumns;
+      private final byte[] trieBytes;
+      private final ByteBuffer[] partitionValues;
+      // The remaining fields are null on a row that only has static data.
+      private final ByteBuffer[] clustering;
+      private final long[] cells;
+      // Assembled complex regular columns by slot, or null if there are none.
+      private final ByteBuffer[] complexValues;
+
+      RowValues(
+          TrieLayoutDescriptor layout,
+          int[] slotColumns,
+          byte[] trieBytes,
+          ByteBuffer[] partitionValues,
+          ByteBuffer[] clustering,
+          long[] cells,
+          ByteBuffer[] complexValues) {
+        this.layout = layout;
+        this.slotColumns = slotColumns;
+        this.trieBytes = trieBytes;
+        this.partitionValues = partitionValues;
+        this.clustering = clustering;
+        this.cells = cells;
+        this.complexValues = complexValues;
+      }
+
+      @Override
+      public ByteBuffer get(int i) {
+        TrieLayoutDescriptor.ProjectionSlot slot = layout.projectionSlots.get(i);
+        ByteBuffer value;
+        switch (slot.sourceKind) {
+          case TrieLayoutDescriptor.SOURCE_CK_COMP:
+            value = clustering == null ? null : clustering[slot.index];
+            break;
+          case TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE:
+            int column = slotColumns[i];
+            return cells == null || column < 0 ? null : cellValue(trieBytes, cells[column]);
+          case TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX:
+            value = complexValues == null ? null : complexValues[i];
+            break;
+          default:
+            value = partitionValues[i];
+            break;
+        }
+        return value == null ? null : value.asReadOnlyBuffer();
+      }
+
+      @Override
+      public int size() {
+        return layout.projectionSlots.size();
       }
     }
 
@@ -563,7 +652,13 @@ public final class TrieRows extends Result {
       this.definitions = definitions;
       this.context = context;
       this.layout = layout;
-      this.slotTrieColIds = new int[layout.projectionSlots.size()];
+      this.clusteringEnds = new int[layout.clusteringComponents.size()];
+      boolean hasRegularComplexSlots = false;
+      for (int i = 0; i < layout.projectionSlots.size(); i++) {
+        hasRegularComplexSlots |=
+            layout.projectionSlots.get(i).sourceKind == TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX;
+      }
+      this.hasRegularComplexSlots = hasRegularComplexSlots;
     }
 
     @Override
@@ -633,14 +728,13 @@ public final class TrieRows extends Result {
     private void initSegment(Segment seg) {
       this.curSeg = seg;
       this.emittedInCurrentSegment = 0;
-      initColumnMapping(seg);
-      this.staticSimpleCells.clear();
-      this.staticComplexCells.clear();
-      this.staticComplexAssembled.clear();
-      this.partitionHadStaticData = false;
-      this.partitionEmittedRegularRow = false;
-      this.emittedStaticOnlyForCurrentPartition = false;
-      this.currentPkComps = null;
+      this.slotColumns = new int[layout.projectionSlots.size()];
+      Arrays.fill(slotColumns, -1);
+      this.staticColumns = mapColumns(seg, true);
+      this.regularColumns = mapColumns(seg, false);
+      this.rowComplexCells = newCellLists(regularColumns.ids.length);
+      this.sharedComponents = 0;
+      startPartition(null, -1);
 
       if (!seg.isSinglePartition() && seg.isReversed()) {
         throw new IllegalArgumentException(
@@ -655,9 +749,10 @@ public final class TrieRows extends Result {
       }
 
       if (seg.isSinglePartition()) {
-        this.currentPkComps =
+        startPartition(
             ByteComparableCodec.unpackPartitionKey(
-                seg.singlePartitionKey, layout.partitionKeyTypes.size());
+                seg.singlePartitionKey, layout.partitionKeyTypes.size()),
+            0);
         if (seg.isReversed() && seg.hasStaticRow()) {
           // Seek 0x18 first on reversed single-partition segments so static columns are loaded
           // before the first descending regular row.
@@ -665,50 +760,57 @@ public final class TrieRows extends Result {
               OnDiskTrieCursor.openChild(
                   seg.liveTrieBytes, rootPos, ByteComparableCodec.EXCLUDED, false);
           if (staticCursor != null) {
-            loadStaticSubtree(staticCursor, 0);
+            while (staticCursor.nextPayload()) {
+              if (payloadTag(staticCursor) == TYPE_CELL) {
+                recordStaticCell(staticCursor, 0);
+              }
+            }
           }
         }
-        this.cursor = new OnDiskTrieCursor(seg.liveTrieBytes, rootPos, seg.isReversed());
-      } else {
-        this.cursor = new OnDiskTrieCursor(seg.liveTrieBytes, rootPos, false);
       }
+      this.cursor = new OnDiskTrieCursor(seg.liveTrieBytes, rootPos, seg.isReversed());
       this.hasPendingEntry = this.cursor.nextPayload();
     }
 
-    private void initColumnMapping(Segment seg) {
-      Arrays.fill(slotTrieColIds, -1);
-      staticTrieToSlot.clear();
-      regularTrieToSlot.clear();
-      List<TrieLayoutDescriptor.ProjectionSlot> slots = layout.projectionSlots;
-      if (!seg.hasColumnRemap()) {
-        int staticOrdinal = 0;
-        int regularOrdinal = 0;
-        for (int i = 0; i < slots.size(); i++) {
-          TrieLayoutDescriptor.ProjectionSlot slot = slots.get(i);
-          if (slot.isStatic()) {
-            slotTrieColIds[i] = staticOrdinal;
-            staticTrieToSlot.put(staticOrdinal++, i);
-          } else if (slot.isRegular()) {
-            slotTrieColIds[i] = regularOrdinal;
-            regularTrieToSlot.put(regularOrdinal++, i);
-          }
-        }
-        return;
-      }
-      mapColumns(seg.staticTrieColIds, seg.staticResultSlots, true, staticTrieToSlot);
-      mapColumns(seg.regularTrieColIds, seg.regularResultSlots, false, regularTrieToSlot);
+    private void startPartition(ByteBuffer[] pkComps, int keyEnd) {
+      this.currentPkComps = pkComps;
+      this.partitionKeyEnd = keyEnd;
+      this.staticCells = new long[staticColumns.ids.length];
+      this.staticComplexCells = newCellLists(staticColumns.ids.length);
+      this.partitionValues = null;
+      this.partitionHadStaticData = false;
+      this.partitionEmittedRegularRow = false;
+      this.emittedStaticOnlyForCurrentPartition = false;
     }
 
-    private void mapColumns(
-        int[] trieColIds, int[] resultSlots, boolean isStatic, Map<Integer, Integer> trieToSlot) {
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static List<ComplexCell>[] newCellLists(int count) {
+      return new List[count];
+    }
+
+    private MappedColumns mapColumns(Segment seg, boolean isStatic) {
+      int[] trieColIds = isStatic ? seg.staticTrieColIds : seg.regularTrieColIds;
+      int[] resultSlots = isStatic ? seg.staticResultSlots : seg.regularResultSlots;
+      if (!seg.hasColumnRemap()) {
+        int slotCount = layout.projectionSlots.size();
+        trieColIds = new int[slotCount];
+        resultSlots = new int[slotCount];
+        int count = 0;
+        for (int i = 0; i < slotCount; i++) {
+          TrieLayoutDescriptor.ProjectionSlot slot = layout.projectionSlots.get(i);
+          if (isStatic ? slot.isStatic() : slot.isRegular()) {
+            trieColIds[count] = count;
+            resultSlots[count++] = i;
+          }
+        }
+        trieColIds = Arrays.copyOf(trieColIds, count);
+      }
+      MappedColumns columns = new MappedColumns(trieColIds);
       for (int k = 0; k < trieColIds.length; k++) {
         int slotIdx = resultSlots[k];
-        if (slotIdx < 0 || slotIdx >= slotTrieColIds.length) {
+        if (slotIdx < 0 || slotIdx >= slotColumns.length) {
           throw new IllegalArgumentException(
-              "TRIE_ROWS column remap slot "
-                  + slotIdx
-                  + " out of range for "
-                  + slotTrieColIds.length);
+              "TRIE_ROWS column remap slot " + slotIdx + " out of range for " + slotColumns.length);
         }
         TrieLayoutDescriptor.ProjectionSlot slot = layout.projectionSlots.get(slotIdx);
         if (isStatic ? !slot.isStatic() : !slot.isRegular()) {
@@ -720,358 +822,316 @@ public final class TrieRows extends Result {
                   + " of source kind "
                   + slot.sourceKind);
         }
-        if (slotTrieColIds[slotIdx] != -1) {
+        if (slotColumns[slotIdx] != -1) {
           throw new IllegalArgumentException("Duplicate TRIE_ROWS column remap slot " + slotIdx);
         }
-        slotTrieColIds[slotIdx] = trieColIds[k];
-        if (!trieToSlot.containsKey(trieColIds[k])) {
-          trieToSlot.put(trieColIds[k], slotIdx);
+        int column = columns.indexOf(trieColIds[k]);
+        slotColumns[slotIdx] = column;
+        if (columns.cellPathTypes[column] == null) {
+          columns.cellPathTypes[column] = slot.cellPathType;
         }
       }
+      return columns;
     }
 
-    private void loadStaticSubtree(OnDiskTrieCursor sc, int pathStart) {
-      while (sc.nextPayload()) {
-        int tag = sc.backingBuffer()[sc.payloadStart()] & 0xFF;
-        if (tag == TYPE_CELL) {
-          recordCell(
-              sc.pathBytes(),
-              pathStart,
-              sc.pathLength(),
-              sc.backingBuffer(),
-              sc.payloadStart(),
-              sc.payloadLength(),
-              true);
-          partitionHadStaticData = true;
-        }
+    private static int payloadTag(OnDiskTrieCursor cursor) {
+      return cursor.backingBuffer()[cursor.payloadStart()] & 0xFF;
+    }
+
+    private void advance() {
+      hasPendingEntry = cursor.nextPayload();
+      int shared = cursor.sharedLength();
+      if (shared < partitionKeyEnd) {
+        partitionKeyEnd = -1;
+      }
+      // The byte after a component decides whether an escaped zero ends it, so it has to be shared
+      // too.
+      while (sharedComponents > 0 && clusteringEnds[sharedComponents - 1] >= shared) {
+        sharedComponents--;
       }
     }
 
     private Row nextRowInCurrentSegment() {
       while (hasPendingEntry) {
-        byte[] path = cursor.pathBytes();
-        int pathLen = cursor.pathLength();
-        byte[] buf = cursor.backingBuffer();
-        int pStart = cursor.payloadStart();
-        int pLen = cursor.payloadLength();
-        int tag = buf[pStart] & 0xFF;
-
+        int tag = payloadTag(cursor);
         if (tag == TYPE_PARTITION_MARKER || tag == TYPE_PARTITION_DATA) {
-          // Emit a pending static-only partition before switching to the next partition.
-          if (!curSeg.isSinglePartition()
-              && currentPkComps != null
-              && partitionHadStaticData
-              && !partitionEmittedRegularRow
-              && !emittedStaticOnlyForCurrentPartition) {
-            emittedStaticOnlyForCurrentPartition = true;
-            return buildRow(
-                currentPkComps, new ByteBuffer[layout.clusteringComponents.size()], true);
-          }
-
           if (!curSeg.isSinglePartition()) {
-            ByteComparableCodec.Peekable p = new ByteComparableCodec.Peekable(path, 0, pathLen);
-            ByteBuffer rawPk = ByteComparableCodec.decodeDecoratedKeyRawPk(layout.partitionerId, p);
-            currentPkComps =
-                ByteComparableCodec.unpackPartitionKey(rawPk, layout.partitionKeyTypes.size());
-            staticSimpleCells.clear();
-            staticComplexCells.clear();
-            staticComplexAssembled.clear();
-            partitionHadStaticData = false;
-            partitionEmittedRegularRow = false;
-            emittedStaticOnlyForCurrentPartition = false;
+            // Emit a pending static-only partition before switching to the next partition.
+            if (hasPendingStaticOnlyRow()) {
+              return buildStaticOnlyRow();
+            }
+            pathReader.reset(cursor.pathBytes(), 0, cursor.pathLength());
+            ByteBuffer rawPk =
+                ByteComparableCodec.decodeDecoratedKeyRawPk(layout.partitionerId, pathReader);
+            startPartition(
+                ByteComparableCodec.unpackPartitionKey(rawPk, layout.partitionKeyTypes.size()),
+                pathReader.pos());
           }
-          hasPendingEntry = cursor.nextPayload();
-          continue;
+          advance();
+        } else if (tag == TYPE_LIVENESS || tag == TYPE_EMPTY_LIVENESS) {
+          int rowStart = partitionKeyEnd;
+          if (rowStart < 0) {
+            throw new IllegalArgumentException("TRIE_ROWS row outside of a partition");
+          }
+          if (rowStart < cursor.pathLength()
+              && (cursor.pathBytes()[rowStart] & 0xFF) == ByteComparableCodec.EXCLUDED) {
+            readStaticRow(rowStart + 1);
+          } else {
+            return readRegularRow(rowStart);
+          }
+        } else {
+          // Skip any other unexpected marker cleanly.
+          advance();
         }
-
-        if (tag == TYPE_LIVENESS || tag == TYPE_EMPTY_LIVENESS) {
-          // Decode partition prefix (if multi-partition) + row prefix (static vs regular).
-          ByteComparableCodec.Peekable p = new ByteComparableCodec.Peekable(path, 0, pathLen);
-          if (!curSeg.isSinglePartition()) {
-            ByteComparableCodec.decodeDecoratedKeyRawPk(layout.partitionerId, p);
-          }
-          int rowStart = p.pos();
-          boolean isStatic =
-              rowStart < pathLen && (path[rowStart] & 0xFF) == ByteComparableCodec.EXCLUDED;
-          if (isStatic) {
-            int staticPrefixEnd = rowStart + 1;
-            byte[] staticPrefix = Arrays.copyOf(path, staticPrefixEnd);
-            boolean skipStatic = curSeg.isSinglePartition() && curSeg.isReversed();
-            hasPendingEntry = cursor.nextPayload();
-            while (hasPendingEntry
-                && startsWith(cursor.pathBytes(), cursor.pathLength(), staticPrefix)) {
-              int cTag = cursor.backingBuffer()[cursor.payloadStart()] & 0xFF;
-              if (cTag == TYPE_CELL) {
-                partitionHadStaticData = true;
-                if (!skipStatic) {
-                  recordCell(
-                      cursor.pathBytes(),
-                      staticPrefixEnd,
-                      cursor.pathLength(),
-                      cursor.backingBuffer(),
-                      cursor.payloadStart(),
-                      cursor.payloadLength(),
-                      true);
-                }
-              }
-              hasPendingEntry = cursor.nextPayload();
-            }
-            continue;
-          }
-
-          ByteBuffer[] ckComps =
-              ByteComparableCodec.decodeClustering(layout.clusteringComponents, p);
-          int rowPrefixEnd = p.pos();
-          byte[] rowPrefix = Arrays.copyOf(path, rowPrefixEnd);
-          rowSimpleCells.clear();
-          rowComplexCells.clear();
-
-          hasPendingEntry = cursor.nextPayload();
-          while (hasPendingEntry
-              && startsWith(cursor.pathBytes(), cursor.pathLength(), rowPrefix)) {
-            int cTag = cursor.backingBuffer()[cursor.payloadStart()] & 0xFF;
-            if (cTag == TYPE_CELL) {
-              recordCell(
-                  cursor.pathBytes(),
-                  rowPrefixEnd,
-                  cursor.pathLength(),
-                  cursor.backingBuffer(),
-                  cursor.payloadStart(),
-                  cursor.payloadLength(),
-                  false);
-            }
-            hasPendingEntry = cursor.nextPayload();
-          }
-
-          if (curSeg.isReversed() && !rowComplexCells.isEmpty()) {
-            // Reversed cursor visits cell paths in descending order; restore ascending OSS50 order.
-            for (List<ComplexCell> cells : rowComplexCells.values()) {
-              Collections.reverse(cells);
-            }
-          }
-
-          partitionEmittedRegularRow = true;
-          return buildRow(currentPkComps, ckComps, false);
-        }
-
-        // Skip any other unexpected marker cleanly.
-        hasPendingEntry = cursor.nextPayload();
       }
 
       // End of segment: check if current partition had static-only data with no regular rows.
-      if (currentPkComps != null
-          && partitionHadStaticData
-          && !partitionEmittedRegularRow
-          && !emittedStaticOnlyForCurrentPartition) {
-        emittedStaticOnlyForCurrentPartition = true;
-        return buildRow(currentPkComps, new ByteBuffer[layout.clusteringComponents.size()], true);
+      return hasPendingStaticOnlyRow() ? buildStaticOnlyRow() : null;
+    }
+
+    private void readStaticRow(int prefixEnd) {
+      // Reversed segments have their static row loaded up front.
+      boolean skipStatic = curSeg.isReversed();
+      advance();
+      while (hasPendingEntry && cursor.sharedLength() >= prefixEnd) {
+        if (payloadTag(cursor) == TYPE_CELL) {
+          if (skipStatic) {
+            partitionHadStaticData = true;
+          } else {
+            recordStaticCell(cursor, prefixEnd);
+          }
+        }
+        advance();
       }
-      return null;
+    }
+
+    private Row readRegularRow(int rowStart) {
+      ByteBuffer[] ckComps = new ByteBuffer[clusteringEnds.length];
+      int decodeStart = rowStart;
+      if (sharedComponents > 0) {
+        System.arraycopy(clustering, 0, ckComps, 0, sharedComponents);
+        decodeStart = clusteringEnds[sharedComponents - 1];
+      }
+      pathReader.reset(cursor.pathBytes(), decodeStart, cursor.pathLength());
+      ByteComparableCodec.decodeClustering(
+          layout.clusteringComponents, pathReader, sharedComponents, ckComps, clusteringEnds);
+      clustering = ckComps;
+      sharedComponents = ckComps.length;
+      int prefixEnd = pathReader.pos();
+
+      long[] cells = new long[regularColumns.ids.length];
+      advance();
+      while (hasPendingEntry && cursor.sharedLength() >= prefixEnd) {
+        if (payloadTag(cursor) == TYPE_CELL) {
+          recordCell(cursor, prefixEnd, regularColumns, cells, rowComplexCells);
+        }
+        advance();
+      }
+      partitionEmittedRegularRow = true;
+      return buildRow(ckComps, cells, hasRegularComplexSlots ? assembleRowComplexValues() : null);
+    }
+
+    private void recordStaticCell(OnDiskTrieCursor cursor, int columnStart) {
+      partitionHadStaticData = true;
+      partitionValues = null;
+      recordCell(cursor, columnStart, staticColumns, staticCells, staticComplexCells);
     }
 
     private void recordCell(
-        byte[] path,
-        int colPathStart,
-        int pathLen,
-        byte[] buf,
-        int pStart,
-        int pLen,
-        boolean isStatic) {
-      ByteComparableCodec.Peekable p =
-          new ByteComparableCodec.Peekable(path, colPathStart, pathLen);
-      int trieColId = (int) ByteComparableCodec.decodeUnsignedVarInt(p);
-      Integer slotIdx =
-          isStatic ? staticTrieToSlot.get(trieColId) : regularTrieToSlot.get(trieColId);
-      if (slotIdx == null) {
+        OnDiskTrieCursor cursor,
+        int columnStart,
+        MappedColumns columns,
+        long[] cells,
+        List<ComplexCell>[] complexCells) {
+      pathReader.reset(cursor.pathBytes(), columnStart, cursor.pathLength());
+      int column = columns.indexOf((int) ByteComparableCodec.decodeUnsignedVarInt(pathReader));
+      if (column < 0) {
         return; // unprojected column
       }
 
-      // Decode cell header to find zero-copy value slice [valStart..valEnd).
-      VIntCoding.ByteCursor bc = new VIntCoding.ByteCursor(buf, pStart + 1, pStart + pLen);
-      int flags = bc.readUnsignedByte();
-      boolean isDeleted = (flags & CELL_IS_DELETED) != 0;
-      boolean isExpiring = (flags & CELL_IS_EXPIRING) != 0;
-      if (isDeleted) {
+      // Decode cell header to find the value.
+      byte[] buf = cursor.backingBuffer();
+      int pos = cursor.payloadStart() + 1;
+      int end = cursor.payloadStart() + cursor.payloadLength();
+      if (pos >= end) {
+        throw new IllegalArgumentException("Truncated cell in TRIE_ROWS");
+      }
+      int flags = buf[pos++];
+      if ((flags & CELL_IS_DELETED) != 0) {
         return; // live trie contains only live cells, guard defensively
       }
-      bc.readUnsignedVInt(); // tsDelta
-      if (isExpiring) {
-        bc.readUnsignedVInt(); // ldtDelta
-        bc.readUnsignedVInt(); // ttlDelta
+      pos = VIntCoding.skipUnsignedVInt(buf, pos, end); // tsDelta
+      if ((flags & CELL_IS_EXPIRING) != 0) {
+        pos = VIntCoding.skipUnsignedVInt(buf, pos, end); // ldtDelta
+        pos = VIntCoding.skipUnsignedVInt(buf, pos, end); // ttlDelta
       }
-      int valStart = bc.pos;
-      int valLen = (pStart + pLen) - valStart;
-      // Read-only zero-copy slice into owned segment liveTrieBytes.
-      ByteBuffer valSlice = ByteBuffer.wrap(buf, valStart, valLen).slice().asReadOnlyBuffer();
+      long value = ((long) pos << 32) | (end - pos);
 
-      if (p.remaining() == 0) {
-        // Simple column cell
-        if (isStatic) {
-          staticSimpleCells.put(trieColId, valSlice);
-        } else {
-          rowSimpleCells.put(trieColId, valSlice);
+      if (pathReader.remaining() == 0) {
+        cells[column] = value;
+      } else if (columns.cellPathTypes[column] != null) {
+        if (complexCells[column] == null) {
+          complexCells[column] = new ArrayList<>(4);
         }
-      } else {
-        // Complex column cell: decode cellPath using the slot's cellPathType
-        RawType cellPathType = layout.projectionSlots.get(slotIdx).cellPathType;
-        if (cellPathType == null) {
-          return;
-        }
-        ByteBuffer cellPathVal = ByteComparableCodec.decodeCellPath(cellPathType, p);
-        Map<Integer, List<ComplexCell>> target = isStatic ? staticComplexCells : rowComplexCells;
-        target
-            .computeIfAbsent(trieColId, k -> new ArrayList<>(4))
-            .add(new ComplexCell(cellPathVal, valSlice));
+        ByteBuffer cellPath =
+            ByteComparableCodec.decodeCellPath(columns.cellPathTypes[column], pathReader);
+        complexCells[column].add(new ComplexCell(cellPath, value));
       }
     }
 
-    private Row buildRow(ByteBuffer[] pkComps, ByteBuffer[] ckComps, boolean staticOnly) {
-      int colCount = layout.projectionSlots.size();
-      List<ByteBuffer> data = new ArrayList<>(colCount);
-      for (int i = 0; i < colCount; i++) {
+    /**
+     * Returns the value of a recorded cell, whose position and length in the trie are in the high
+     * and low half of {@code cell}, or null if {@code cell} is 0: a value never starts there, as
+     * its header precedes it.
+     */
+    private static ByteBuffer cellValue(byte[] trieBytes, long cell) {
+      return cell == 0
+          ? null
+          : ByteBuffer.wrap(trieBytes, (int) (cell >>> 32), (int) cell).slice().asReadOnlyBuffer();
+    }
+
+    private boolean hasPendingStaticOnlyRow() {
+      return currentPkComps != null
+          && partitionHadStaticData
+          && !partitionEmittedRegularRow
+          && !emittedStaticOnlyForCurrentPartition;
+    }
+
+    private Row buildStaticOnlyRow() {
+      emittedStaticOnlyForCurrentPartition = true;
+      return buildRow(null, null, null);
+    }
+
+    private Row buildRow(ByteBuffer[] ckComps, long[] cells, ByteBuffer[] complexValues) {
+      if (partitionValues == null) {
+        partitionValues = buildPartitionValues();
+      }
+      return new DefaultRow(
+          definitions,
+          new RowValues(
+              layout,
+              slotColumns,
+              curSeg.liveTrieBytes,
+              partitionValues,
+              ckComps,
+              cells,
+              complexValues),
+          context);
+    }
+
+    private ByteBuffer[] buildPartitionValues() {
+      ByteBuffer[] values = new ByteBuffer[slotColumns.length];
+      for (int i = 0; i < values.length; i++) {
         TrieLayoutDescriptor.ProjectionSlot slot = layout.projectionSlots.get(i);
-        switch (slot.sourceKind) {
-          case TrieLayoutDescriptor.SOURCE_PK_COMP:
-            data.add(pkComps[slot.index] == null ? null : pkComps[slot.index].asReadOnlyBuffer());
-            break;
-          case TrieLayoutDescriptor.SOURCE_CK_COMP:
-            data.add(
-                staticOnly || ckComps[slot.index] == null
-                    ? null
-                    : ckComps[slot.index].asReadOnlyBuffer());
-            break;
-          case TrieLayoutDescriptor.SOURCE_STATIC_SIMPLE:
-            {
-              ByteBuffer bb = staticSimpleCells.get(slotTrieColIds[i]);
-              data.add(bb == null ? null : bb.asReadOnlyBuffer());
-              break;
-            }
-          case TrieLayoutDescriptor.SOURCE_STATIC_COMPLEX:
-            {
-              int trieColId = slotTrieColIds[i];
-              ByteBuffer cached = staticComplexAssembled.get(trieColId);
-              if (cached == null && staticComplexCells.containsKey(trieColId)) {
-                cached =
-                    assembleComplex(slot, staticComplexCells.get(trieColId), definitions.get(i));
-                if (cached != null) {
-                  staticComplexAssembled.put(trieColId, cached);
-                }
-              }
-              data.add(cached == null ? null : cached.asReadOnlyBuffer());
-              break;
-            }
-          case TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE:
-            {
-              ByteBuffer bb = staticOnly ? null : rowSimpleCells.get(slotTrieColIds[i]);
-              data.add(bb == null ? null : bb.asReadOnlyBuffer());
-              break;
-            }
-          case TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX:
-            data.add(
-                staticOnly
-                    ? null
-                    : assembleComplex(
-                        slot, rowComplexCells.get(slotTrieColIds[i]), definitions.get(i)));
-            break;
-          default:
-            data.add(null);
-            break;
+        int column = slotColumns[i];
+        if (slot.sourceKind == TrieLayoutDescriptor.SOURCE_PK_COMP) {
+          values[i] = currentPkComps[slot.index];
+        } else if (slot.sourceKind == TrieLayoutDescriptor.SOURCE_STATIC_SIMPLE && column >= 0) {
+          values[i] = cellValue(curSeg.liveTrieBytes, staticCells[column]);
+        } else if (slot.sourceKind == TrieLayoutDescriptor.SOURCE_STATIC_COMPLEX && column >= 0) {
+          values[i] =
+              assembleComplex(
+                  slot, staticComplexCells[column], curSeg.liveTrieBytes, definitions.get(i));
         }
       }
-      return new DefaultRow(definitions, data, context);
+      return values;
+    }
+
+    private ByteBuffer[] assembleRowComplexValues() {
+      if (curSeg.isReversed()) {
+        // Reversed cursor visits cell paths in descending order; restore ascending OSS50 order.
+        for (List<ComplexCell> cells : rowComplexCells) {
+          if (cells != null) {
+            Collections.reverse(cells);
+          }
+        }
+      }
+      ByteBuffer[] values = new ByteBuffer[slotColumns.length];
+      for (int i = 0; i < values.length; i++) {
+        TrieLayoutDescriptor.ProjectionSlot slot = layout.projectionSlots.get(i);
+        if (slot.sourceKind == TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX && slotColumns[i] >= 0) {
+          values[i] =
+              assembleComplex(
+                  slot, rowComplexCells[slotColumns[i]], curSeg.liveTrieBytes, definitions.get(i));
+        }
+      }
+      for (List<ComplexCell> cells : rowComplexCells) {
+        if (cells != null) {
+          cells.clear();
+        }
+      }
+      return values;
     }
 
     private static ByteBuffer assembleComplex(
         TrieLayoutDescriptor.ProjectionSlot slot,
         List<ComplexCell> cells,
+        byte[] trieBytes,
         ColumnDefinition colDef) {
       if (cells == null || cells.isEmpty()) {
         return null;
       }
-      ByteArrayOutputStream out = new ByteArrayOutputStream(32);
-      if (slot.complexKind == TrieLayoutDescriptor.COMPLEX_SET) {
-        writeInt32(out, cells.size());
-        for (int i = 0; i < cells.size(); i++) {
-          writeSizedBuffer(out, cells.get(i).path);
-        }
-        return ByteBuffer.wrap(out.toByteArray()).asReadOnlyBuffer();
-      }
-      if (slot.complexKind == TrieLayoutDescriptor.COMPLEX_LIST) {
-        writeInt32(out, cells.size());
-        for (int i = 0; i < cells.size(); i++) {
-          writeSizedBuffer(out, cells.get(i).value);
-        }
-        return ByteBuffer.wrap(out.toByteArray()).asReadOnlyBuffer();
-      }
-      if (slot.complexKind == TrieLayoutDescriptor.COMPLEX_MAP) {
-        writeInt32(out, cells.size());
-        for (int i = 0; i < cells.size(); i++) {
-          ComplexCell c = cells.get(i);
-          writeSizedBuffer(out, c.path);
-          writeSizedBuffer(out, c.value);
-        }
-        return ByteBuffer.wrap(out.toByteArray()).asReadOnlyBuffer();
-      }
       if (slot.complexKind == TrieLayoutDescriptor.COMPLEX_UDT) {
-        int fieldCount = 0;
-        if (colDef.getType() instanceof UserDefinedType) {
-          fieldCount = ((UserDefinedType) colDef.getType()).getFieldTypes().size();
-        }
-        int maxIdx = fieldCount - 1;
-        for (int i = 0; i < cells.size(); i++) {
-          short idx = cells.get(i).path.getShort(cells.get(i).path.position());
-          if (idx < 0) {
-            throw new IllegalArgumentException("Negative UDT field index: " + idx);
-          }
-          if (idx > maxIdx) {
-            maxIdx = idx;
-          }
-        }
-        ByteBuffer[] fields = new ByteBuffer[maxIdx + 1];
-        for (int i = 0; i < cells.size(); i++) {
-          short idx = cells.get(i).path.getShort(cells.get(i).path.position());
-          if (idx < fields.length) {
-            fields[idx] = cells.get(i).value;
-          }
-        }
-        for (int i = 0; i < fields.length; i++) {
-          if (fields[i] == null) {
-            writeInt32(out, -1);
-          } else {
-            writeSizedBuffer(out, fields[i]);
-          }
-        }
-        return ByteBuffer.wrap(out.toByteArray()).asReadOnlyBuffer();
+        return assembleUdt(cells, trieBytes, colDef);
       }
-      return null;
+      boolean hasPaths = slot.complexKind != TrieLayoutDescriptor.COMPLEX_LIST;
+      boolean hasValues = slot.complexKind != TrieLayoutDescriptor.COMPLEX_SET;
+      int size = 4;
+      for (int i = 0; i < cells.size(); i++) {
+        ComplexCell c = cells.get(i);
+        size += (hasPaths ? 4 + c.path.remaining() : 0) + (hasValues ? 4 + (int) c.value : 0);
+      }
+      ByteBuffer out = ByteBuffer.allocate(size);
+      out.putInt(cells.size());
+      for (int i = 0; i < cells.size(); i++) {
+        ComplexCell c = cells.get(i);
+        if (hasPaths) {
+          out.putInt(c.path.remaining()).put(c.path.duplicate());
+        }
+        if (hasValues) {
+          writeValue(out, trieBytes, c.value);
+        }
+      }
+      out.flip();
+      return out;
     }
 
-    private static void writeInt32(ByteArrayOutputStream out, int v) {
-      out.write((v >>> 24) & 0xFF);
-      out.write((v >>> 16) & 0xFF);
-      out.write((v >>> 8) & 0xFF);
-      out.write(v & 0xFF);
-    }
-
-    private static void writeSizedBuffer(ByteArrayOutputStream out, ByteBuffer bb) {
-      int len = bb.remaining();
-      writeInt32(out, len);
-      ByteBuffer dup = bb.duplicate();
-      for (int i = 0; i < len; i++) {
-        out.write(dup.get() & 0xFF);
+    private static ByteBuffer assembleUdt(
+        List<ComplexCell> cells, byte[] trieBytes, ColumnDefinition colDef) {
+      int fieldCount = 0;
+      if (colDef.getType() instanceof UserDefinedType) {
+        fieldCount = ((UserDefinedType) colDef.getType()).getFieldTypes().size();
       }
-    }
-
-    private static boolean startsWith(byte[] path, int pathLen, byte[] prefix) {
-      if (pathLen < prefix.length) {
-        return false;
+      for (int i = 0; i < cells.size(); i++) {
+        short idx = cells.get(i).path.getShort(0);
+        if (idx < 0) {
+          throw new IllegalArgumentException("Negative UDT field index: " + idx);
+        }
+        fieldCount = Math.max(fieldCount, idx + 1);
       }
-      for (int i = 0; i < prefix.length; i++) {
-        if (path[i] != prefix[i]) {
-          return false;
+      long[] fields = new long[fieldCount];
+      for (int i = 0; i < cells.size(); i++) {
+        fields[cells.get(i).path.getShort(0)] = cells.get(i).value;
+      }
+      int size = 0;
+      for (long field : fields) {
+        size += 4 + (int) field;
+      }
+      ByteBuffer out = ByteBuffer.allocate(size);
+      for (long field : fields) {
+        if (field == 0) {
+          out.putInt(-1);
+        } else {
+          writeValue(out, trieBytes, field);
         }
       }
-      return true;
+      out.flip();
+      return out;
+    }
+
+    private static void writeValue(ByteBuffer out, byte[] trieBytes, long cell) {
+      int len = (int) cell;
+      out.putInt(len).put(trieBytes, (int) (cell >>> 32), len);
     }
   }
 }

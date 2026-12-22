@@ -145,6 +145,18 @@ public final class VIntCoding {
     out.write(firstByteMask | (int) (value >>> (extraBytes * 8)));
   }
 
+  /** Returns the position after the unsigned vint at {@code pos}, which must end by {@code end}. */
+  static int skipUnsignedVInt(byte[] data, int pos, int end) {
+    int next = pos + 1;
+    if (pos < end && data[pos] < 0) {
+      next += Integer.numberOfLeadingZeros(~(data[pos] << 24));
+    }
+    if (next > end) {
+      throw new IllegalArgumentException("Unexpected end of buffer at " + end);
+    }
+    return next;
+  }
+
   public static final class ByteCursor {
     public final byte[] data;
     public int pos;

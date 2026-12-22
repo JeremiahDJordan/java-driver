@@ -55,6 +55,7 @@ public final class OnDiskTrieCursor {
 
   private byte[] path = new byte[128];
   private int pathLen = 0;
+  private int sharedLen = 0;
 
   private int payloadStart = -1;
   private int payloadLen = 0;
@@ -201,6 +202,7 @@ public final class OnDiskTrieCursor {
     if (exhausted) {
       return false;
     }
+    sharedLen = pathLen;
     if (beforeFirst) {
       beforeFirst = false;
       if (payloadStart >= 0) {
@@ -221,6 +223,11 @@ public final class OnDiskTrieCursor {
 
   public int pathLength() {
     return pathLen;
+  }
+
+  /** Returns how much of the current path is unchanged since the previous payload. */
+  public int sharedLength() {
+    return sharedLen;
   }
 
   public byte[] backingBuffer() {
@@ -381,6 +388,7 @@ public final class OnDiskTrieCursor {
     while (stackSize > 0) {
       stackSize--;
       pathLen = stDepth[stackSize];
+      sharedLen = Math.min(sharedLen, pathLen);
       nodePostCodePos = stPostCodePos[stackSize];
       nodeCode = stNodeCode[stackSize];
       nodeNextIndex = stNextIndex[stackSize];

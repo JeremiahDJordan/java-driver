@@ -61,15 +61,20 @@ public final class ByteComparableCodec {
    * Peekable reader over an OSS50 byte slice, supporting bitwise inversion for reversed components.
    */
   public static final class Peekable {
-    private final byte[] buf;
+    private byte[] buf;
     private int pos;
-    private final int end;
+    private int end;
     private boolean reversed;
 
     public Peekable(byte[] buf, int pos, int end) {
+      reset(buf, pos, end);
+    }
+
+    void reset(byte[] buf, int pos, int end) {
       this.buf = buf;
       this.pos = pos;
       this.end = end;
+      this.reversed = false;
     }
 
     public int pos() {
@@ -1175,37 +1180,43 @@ public final class ByteComparableCodec {
 
   public static ByteBuffer[] decodeClustering(
       List<TrieLayoutDescriptor.ClusteringComponent> ckComponents, Peekable in) {
-    if (ckComponents.isEmpty()) {
-      int b = in.next();
-      if (b != TERMINATOR) {
-        throw new IllegalArgumentException(
-            "Expected Clustering.EMPTY byte 0x38, got 0x" + Integer.toHexString(b));
-      }
-      return new ByteBuffer[0];
-    }
     ByteBuffer[] result = new ByteBuffer[ckComponents.size()];
-    for (int i = 0; i < ckComponents.size(); i++) {
+    decodeClustering(ckComponents, in, 0, result, new int[result.length]);
+    return result;
+  }
+
+  /**
+   * Decodes the components from {@code first} on into {@code values}, and the position in {@code
+   * in} where each one ends into {@code ends}.
+   */
+  static void decodeClustering(
+      List<TrieLayoutDescriptor.ClusteringComponent> ckComponents,
+      Peekable in,
+      int first,
+      ByteBuffer[] values,
+      int[] ends) {
+    for (int i = first; i < values.length; i++) {
       TrieLayoutDescriptor.ClusteringComponent cc = ckComponents.get(i);
       int sep = nextOrThrow(in);
       if (sep == NEXT_CLUSTERING_NULL) {
-        result[i] = null;
+        values[i] = null;
       } else if (sep == NEXT_COMPONENT_NULL || sep == NEXT_COMPONENT_NULL_REVERSED) {
-        result[i] = ByteBuffer.allocate(0);
+        values[i] = ByteBuffer.allocate(0);
       } else if (sep == NEXT_COMPONENT) {
         in.setReversed(cc.reversed);
-        result[i] = readType(cc.baseType, in);
+        values[i] = readType(cc.baseType, in);
         in.setReversed(false);
       } else {
         throw new IllegalArgumentException(
             "Unexpected separator in OSS50 clustering: 0x" + Integer.toHexString(sep));
       }
+      ends[i] = in.pos();
     }
     int term = in.next();
     if (term != TERMINATOR) {
       throw new IllegalArgumentException(
           "Expected TERMINATOR after OSS50 clustering, got 0x" + Integer.toHexString(term));
     }
-    return result;
   }
 
   public static byte[] encodeCellPath(RawType cellPathType, ByteBuffer cellPathValue) {

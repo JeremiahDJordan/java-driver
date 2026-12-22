@@ -992,6 +992,17 @@ public class TrieProtocolCodecAndCursorTest {
   }
 
   @Test
+  public void should_reject_row_outside_of_a_partition() {
+    TrieLayoutDescriptor layout = keyAndValueLayout(false);
+    byte[] key = ByteComparableCodec.encodeMurmur3DecoratedKey(ByteBuffer.wrap(utf8("k")));
+    List<OnDiskTrieImmediateWriter.Entry> live = new ArrayList<>();
+    addRow(live, layout, key, "a", "v");
+    assertThatThrownBy(() -> readRows(layout, (byte) 0, 1, null, live))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("outside of a partition");
+  }
+
+  @Test
   public void should_read_map_and_udt_with_expiring_cells() {
     RawType smallint = RawType.PRIMITIVES.get(ProtocolConstants.DataType.SMALLINT);
     TrieLayoutDescriptor layout =
