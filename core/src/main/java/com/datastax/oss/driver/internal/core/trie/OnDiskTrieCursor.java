@@ -66,12 +66,12 @@ public final class OnDiskTrieCursor {
   private int nodeExtra = 0;
   private int nodeBitmapChildIdx = 0;
 
-  private int[] stDepth = new int[64];
-  private int[] stPostCodePos = new int[64];
-  private int[] stNodeCode = new int[64];
-  private int[] stNextIndex = new int[64];
-  private int[] stExtra = new int[64];
-  private int[] stBitmapChildIdx = new int[64];
+  private int[] stDepth = new int[16];
+  private int[] stPostCodePos = new int[16];
+  private int[] stNodeCode = new int[16];
+  private int[] stNextIndex = new int[16];
+  private int[] stExtra = new int[16];
+  private int[] stBitmapChildIdx = new int[16];
   private int stackSize = 0;
 
   private boolean exhausted;
