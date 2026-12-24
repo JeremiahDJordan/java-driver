@@ -215,4 +215,12 @@ public interface InternalDriverContext extends DriverContext {
   default Object getMetricRegistry() {
     return null;
   }
+
+  /**
+   * Whether {@link #getFrameCodec()} can decode the results of connections that negotiate {@code
+   * TRIE_FORMAT}. This does not change during the life of the context.
+   */
+  default boolean isTrieFormatEnabled() {
+    return false;
+  }
 }

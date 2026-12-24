@@ -67,6 +67,18 @@ public class DefaultAsyncResultSet implements AsyncResultSet {
     this.currentPage = () -> iterator;
   }
 
+  public DefaultAsyncResultSet(
+      ColumnDefinitions definitions,
+      ExecutionInfo executionInfo,
+      CountingIterator<Row> rowIterator,
+      CqlSession session) {
+    this.definitions = definitions;
+    this.executionInfo = executionInfo;
+    this.session = session;
+    this.iterator = rowIterator;
+    this.currentPage = () -> iterator;
+  }
+
   @NonNull
   @Override
   public ColumnDefinitions getColumnDefinitions() {

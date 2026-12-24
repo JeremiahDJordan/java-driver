@@ -65,8 +65,11 @@ import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
 import com.datastax.oss.driver.internal.core.ConsistencyLevelRegistry;
 import com.datastax.oss.driver.internal.core.DefaultProtocolFeature;
 import com.datastax.oss.driver.internal.core.ProtocolVersionRegistry;
+import com.datastax.oss.driver.internal.core.channel.DriverChannel;
 import com.datastax.oss.driver.internal.core.context.InternalDriverContext;
 import com.datastax.oss.driver.internal.core.data.ValuesHelper;
+import com.datastax.oss.driver.internal.core.trie.TrieLayoutDescriptor;
+import com.datastax.oss.driver.internal.core.trie.TrieRows;
 import com.datastax.oss.driver.shaded.guava.common.annotations.VisibleForTesting;
 import com.datastax.oss.driver.shaded.guava.common.collect.ImmutableList;
 import com.datastax.oss.driver.shaded.guava.common.primitives.Ints;
@@ -119,8 +122,61 @@ public class Conversions {
     }
   }
 
+  /**
+   * Converts a statement to a request for {@code channel}; on a {@code TRIE_FORMAT} channel, a
+   * bound statement only skips result metadata once its {@code TRIE_ROWS} layout is cached.
+   */
+  public static Message toMessage(
+      Statement<?> statement,
+      DriverExecutionProfile config,
+      InternalDriverContext context,
+      DriverChannel channel) {
+    return toMessage(statement, config, context, channel, resultMetadataSnapshot(statement));
+  }
+
+  /**
+   * @param resultMetadata the result metadata of a bound statement's {@link
+   *     DefaultPreparedStatement}, read once for this execution; null for other statements.
+   */
+  public static Message toMessage(
+      Statement<?> statement,
+      DriverExecutionProfile config,
+      InternalDriverContext context,
+      DriverChannel channel,
+      DefaultPreparedStatement.ResultMetadata resultMetadata) {
+    return toMessage(
+        statement,
+        config,
+        context,
+        channel != null && channel.isTrieFormatEnabled(),
+        resultMetadata);
+  }
+
   public static Message toMessage(
       Statement<?> statement, DriverExecutionProfile config, InternalDriverContext context) {
+    return toMessage(statement, config, context, false, resultMetadataSnapshot(statement));
+  }
+
+  /**
+   * Returns the current result metadata of a bound statement's {@link DefaultPreparedStatement}, or
+   * null for any other statement.
+   */
+  public static DefaultPreparedStatement.ResultMetadata resultMetadataSnapshot(Object statement) {
+    if (statement instanceof BoundStatement) {
+      PreparedStatement preparedStatement = ((BoundStatement) statement).getPreparedStatement();
+      if (preparedStatement instanceof DefaultPreparedStatement) {
+        return ((DefaultPreparedStatement) preparedStatement).getResultMetadataSnapshot();
+      }
+    }
+    return null;
+  }
+
+  private static Message toMessage(
+      Statement<?> statement,
+      DriverExecutionProfile config,
+      InternalDriverContext context,
+      boolean trieFormatEnabled,
+      DefaultPreparedStatement.ResultMetadata resultMetadata) {
     ConsistencyLevelRegistry consistencyLevelRegistry = context.getConsistencyLevelRegistry();
     ConsistencyLevel consistency = statement.getConsistencyLevel();
     int consistencyCode =
@@ -185,8 +241,23 @@ public class Conversions {
           protocolVersion, DefaultProtocolFeature.UNSET_BOUND_VALUES)) {
         ensureAllSet(boundStatement);
       }
+      PreparedStatement preparedStatement = boundStatement.getPreparedStatement();
+      ByteBuffer resultMetadataId;
+      ColumnDefinitions resultSetDefinitions;
+      TrieLayoutDescriptor trieLayout;
+      if (resultMetadata != null) {
+        resultMetadataId = resultMetadata.getResultMetadataId();
+        resultSetDefinitions = resultMetadata.getResultSetDefinitions();
+        trieLayout = resultMetadata.getTrieLayout();
+      } else {
+        resultMetadataId = preparedStatement.getResultMetadataId();
+        resultSetDefinitions = preparedStatement.getResultSetDefinitions();
+        trieLayout = null;
+      }
+      // A TRIE_ROWS response without result metadata also omits its layout, so keep requesting
+      // metadata until the layout for this result metadata id is cached.
       boolean skipMetadata =
-          boundStatement.getPreparedStatement().getResultSetDefinitions().size() > 0;
+          resultSetDefinitions.size() > 0 && (!trieFormatEnabled || trieLayout != null);
       QueryOptions queryOptions =
           new QueryOptions(
               consistencyCode,
@@ -199,9 +270,7 @@ public class Conversions {
               timestamp,
               null,
               nowInSeconds);
-      PreparedStatement preparedStatement = boundStatement.getPreparedStatement();
       ByteBuffer id = preparedStatement.getId();
-      ByteBuffer resultMetadataId = preparedStatement.getResultMetadataId();
       return new Execute(
           Bytes.getArray(id),
           (resultMetadataId == null) ? null : Bytes.getArray(resultMetadataId),
@@ -321,12 +390,57 @@ public class Conversions {
       ExecutionInfo executionInfo,
       CqlSession session,
       InternalDriverContext context) {
+    return toResultSet(
+        result,
+        executionInfo,
+        session,
+        context,
+        resultMetadataSnapshot(executionInfo.getRequest()));
+  }
+
+  /**
+   * @param requestResultMetadata the result metadata the request was built from (see {@link
+   *     #toMessage(Statement, DriverExecutionProfile, InternalDriverContext, DriverChannel,
+   *     DefaultPreparedStatement.ResultMetadata)}), used to decode a {@code TRIE_ROWS} response
+   *     without metadata.
+   */
+  public static AsyncResultSet toResultSet(
+      Result result,
+      ExecutionInfo executionInfo,
+      CqlSession session,
+      InternalDriverContext context,
+      DefaultPreparedStatement.ResultMetadata requestResultMetadata) {
     if (result instanceof Rows) {
       Rows rows = (Rows) result;
       Statement<?> statement = (Statement<?>) executionInfo.getRequest();
       ColumnDefinitions columnDefinitions = getResultDefinitions(rows, statement, context);
       return new DefaultAsyncResultSet(
           columnDefinitions, executionInfo, rows.getData(), session, context);
+    } else if (result instanceof TrieRows) {
+      TrieRows trieRows = (TrieRows) result;
+      Statement<?> statement = (Statement<?>) executionInfo.getRequest();
+      ColumnDefinitions columnDefinitions;
+      TrieLayoutDescriptor layout;
+      if (trieRows.layout == null) {
+        if (requestResultMetadata == null || requestResultMetadata.getTrieLayout() == null) {
+          ByteBuffer id =
+              (requestResultMetadata == null) ? null : requestResultMetadata.getResultMetadataId();
+          throw new IllegalStateException(
+              "Received TRIE_ROWS without metadata, but no layout is cached for result metadata id "
+                  + (id == null ? "null" : Bytes.toHexString(id)));
+        }
+        columnDefinitions = requestResultMetadata.getResultSetDefinitions();
+        layout = requestResultMetadata.getTrieLayout();
+      } else {
+        columnDefinitions = toColumnDefinitions(trieRows.metadata, context);
+        layout = trieRows.layout;
+        updateResultMetadata(trieRows, statement, columnDefinitions, requestResultMetadata);
+      }
+      return new DefaultAsyncResultSet(
+          columnDefinitions,
+          executionInfo,
+          trieRows.rowIterator(layout, columnDefinitions, context),
+          session);
     } else if (result instanceof Prepared) {
       // This should never happen
       throw new IllegalArgumentException("Unexpected PREPARED response to a CQL query");
@@ -336,9 +450,48 @@ public class Conversions {
     }
   }
 
+  /**
+   * Records the result metadata and layout of a {@code TRIE_ROWS} response on the prepared
+   * statement: replaces both if the server signaled a schema change, otherwise caches the layout
+   * unless the result metadata changed since the request was built.
+   */
+  private static void updateResultMetadata(
+      TrieRows trieRows,
+      Statement<?> statement,
+      ColumnDefinitions definitions,
+      DefaultPreparedStatement.ResultMetadata requestResultMetadata) {
+    if (!(statement instanceof BoundStatement)) {
+      return;
+    }
+    PreparedStatement preparedStatement = ((BoundStatement) statement).getPreparedStatement();
+    byte[] newResultMetadataId = trieRows.metadata.newResultMetadataId;
+    if (newResultMetadataId != null) {
+      ByteBuffer id = ByteBuffer.wrap(newResultMetadataId).asReadOnlyBuffer();
+      if (preparedStatement instanceof DefaultPreparedStatement) {
+        if (requestResultMetadata != null) {
+          ((DefaultPreparedStatement) preparedStatement)
+              .compareAndSetResultMetadata(requestResultMetadata, id, definitions, trieRows.layout);
+        } else {
+          ((DefaultPreparedStatement) preparedStatement)
+              .setResultMetadata(id, definitions, trieRows.layout);
+        }
+      } else {
+        preparedStatement.setResultMetadata(id, definitions);
+      }
+    } else if (requestResultMetadata != null
+        && preparedStatement instanceof DefaultPreparedStatement) {
+      ((DefaultPreparedStatement) preparedStatement)
+          .cacheTrieLayout(requestResultMetadata, trieRows.layout);
+    }
+  }
+
   public static ColumnDefinitions getResultDefinitions(
       Rows rows, Statement<?> statement, InternalDriverContext context) {
-    RowsMetadata rowsMetadata = rows.getMetadata();
+    return getResultDefinitions(rows.getMetadata(), statement, context);
+  }
+
+  public static ColumnDefinitions getResultDefinitions(
+      RowsMetadata rowsMetadata, Statement<?> statement, InternalDriverContext context) {
     if (rowsMetadata.columnSpecs.isEmpty()) {
       // If the response has no metadata, it means the request had SKIP_METADATA set, the driver
       // only ever does that for bound statements.
