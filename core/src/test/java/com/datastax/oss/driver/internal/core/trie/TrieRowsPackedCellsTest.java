@@ -478,7 +478,8 @@ public class TrieRowsPackedCellsTest {
             (byte) flags,
             rowCount,
             ByteBuffer.allocate(4),
-            OnDiskTrieImmediateWriter.write(entries, isReversed));
+            OnDiskTrieImmediateWriter.write(entries, isReversed),
+            null);
     RowsMetadata metadata = new RowsMetadata(specs, null, null, null);
     List<Row> rows = new ArrayList<>();
     new TrieRows(metadata, layout, Collections.singletonList(segment))
