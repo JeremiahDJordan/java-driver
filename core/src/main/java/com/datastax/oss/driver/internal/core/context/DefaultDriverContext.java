@@ -90,6 +90,7 @@ import com.datastax.oss.driver.internal.core.ssl.SslHandlerFactory;
 import com.datastax.oss.driver.internal.core.tracker.MultiplexingRequestTracker;
 import com.datastax.oss.driver.internal.core.tracker.NoopRequestTracker;
 import com.datastax.oss.driver.internal.core.tracker.RequestLogFormatter;
+import com.datastax.oss.driver.internal.core.trie.TrieProtocolV5ClientCodecs;
 import com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecRegistry;
 import com.datastax.oss.driver.internal.core.util.DefaultDependencyChecker;
 import com.datastax.oss.driver.internal.core.util.Reflection;
@@ -229,6 +230,7 @@ public class DefaultDriverContext implements InternalDriverContext {
 
   private final DriverConfig config;
   private final DriverConfigLoader configLoader;
+  private final boolean trieFormatEnabled;
   private final ChannelPoolFactory channelPoolFactory = new ChannelPoolFactory();
   private final CodecRegistry codecRegistry;
   private final String sessionName;
@@ -255,6 +257,9 @@ public class DefaultDriverContext implements InternalDriverContext {
     this.config = configLoader.getInitialConfig();
     this.configLoader = configLoader;
     DriverExecutionProfile defaultProfile = config.getDefaultProfile();
+    // The frame codec is only built once, so a reload must not change this.
+    this.trieFormatEnabled =
+        defaultProfile.getBoolean(DefaultDriverOption.PROTOCOL_TRIE_FORMAT_ENABLED, false);
     if (defaultProfile.isDefined(DefaultDriverOption.SESSION_NAME)) {
       this.sessionName = defaultProfile.getString(DefaultDriverOption.SESSION_NAME);
     } else {
@@ -454,7 +459,7 @@ public class DefaultDriverContext implements InternalDriverContext {
         getCompressor(),
         new ProtocolV3ClientCodecs(),
         new ProtocolV4ClientCodecsForDse(),
-        new ProtocolV5ClientCodecs(),
+        trieFormatEnabled ? new TrieProtocolV5ClientCodecs() : new ProtocolV5ClientCodecs(),
         new ProtocolV6ClientCodecs(),
         new DseProtocolV1ClientCodecs(),
         new DseProtocolV2ClientCodecs());
@@ -1060,5 +1065,10 @@ public class DefaultDriverContext implements InternalDriverContext {
   @Override
   public Object getMetricRegistry() {
     return metricRegistry;
+  }
+
+  @Override
+  public boolean isTrieFormatEnabled() {
+    return trieFormatEnabled;
   }
 }

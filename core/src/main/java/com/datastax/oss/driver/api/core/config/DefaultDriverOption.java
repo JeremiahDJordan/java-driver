@@ -1041,7 +1041,14 @@ public enum DefaultDriverOption implements DriverOption {
    *
    * <p>Value-Type: boolean
    */
-  ADDRESS_TRANSLATOR_RESOLVE_ADDRESSES("advanced.address-translator.resolve-addresses");
+  ADDRESS_TRANSLATOR_RESOLVE_ADDRESSES("advanced.address-translator.resolve-addresses"),
+  /**
+   * Whether to negotiate the CEP-57 {@code TRIE_FORMAT=1} native protocol extension on protocol V5
+   * connections whose server advertises it, so that reads may return {@code TRIE_ROWS} results.
+   *
+   * <p>Value-type: boolean
+   */
+  PROTOCOL_TRIE_FORMAT_ENABLED("advanced.protocol.trie-format.enabled");
 
   private final String path;
 
