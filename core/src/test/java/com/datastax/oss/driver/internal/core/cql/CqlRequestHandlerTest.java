@@ -275,6 +275,34 @@ public class CqlRequestHandlerTest extends CqlRequestHandlerTestBase {
   }
 
   @Test
+  public void should_emit_trie_rows_in_row_order() {
+    try (RequestHandlerTestHarness harness =
+        RequestHandlerTestHarness.builder()
+            .withResponse(node1, defaultFrameOf(trieRowsWithRowOrder()))
+            .build()) {
+      when(harness.getChannel(node1).isTrieFormatEnabled()).thenReturn(true);
+
+      CompletionStage<AsyncResultSet> resultSetFuture =
+          new CqlRequestHandler(
+                  UNDEFINED_IDEMPOTENCE_STATEMENT,
+                  harness.getSession(),
+                  harness.getContext(),
+                  "test")
+              .handle();
+
+      assertThatStage(resultSetFuture)
+          .isSuccess(
+              resultSet -> {
+                List<Integer> cks = new ArrayList<>();
+                for (Row row : resultSet.currentPage()) {
+                  cks.add(row.getBytesUnsafe("ck").getInt(0));
+                }
+                assertThat(cks).containsExactly(2, 0, 1);
+              });
+    }
+  }
+
+  @Test
   public void should_skip_metadata_once_trie_layout_is_cached_and_refresh_it_on_metadata_change() {
     ByteBuffer id1 = Bytes.fromHexString("0x0101");
     ByteBuffer id2 = Bytes.fromHexString("0x0202");
@@ -597,7 +625,48 @@ public class CqlRequestHandlerTest extends CqlRequestHandlerTestBase {
             TrieRows.SEGMENT_FLAG_SINGLE_PARTITION,
             1,
             ByteBuffer.allocate(4).putInt(0, 7),
-            trieBytes);
+            trieBytes,
+            null);
+    return new TrieRows(metadata, layout, Collections.singletonList(segment));
+  }
+
+  // Single partition with clustering rows ck = 0, 1, 2, emitted as 2, 0, 1.
+  private static TrieRows trieRowsWithRowOrder() {
+    RawType intType = RawType.PRIMITIVES.get(ProtocolConstants.DataType.INT);
+    TrieLayoutDescriptor layout =
+        new TrieLayoutDescriptor(
+            TrieLayoutDescriptor.PARTITIONER_MURMUR3,
+            Collections.singletonList(intType),
+            Collections.singletonList(new TrieLayoutDescriptor.ClusteringComponent(intType, false)),
+            Collections.singletonList(
+                new TrieLayoutDescriptor.ProjectionSlot(
+                    TrieLayoutDescriptor.SOURCE_CK_COMP,
+                    0,
+                    TrieLayoutDescriptor.COMPLEX_NONE,
+                    null)));
+    List<OnDiskTrieImmediateWriter.Entry> live = new ArrayList<>();
+    live.add(new OnDiskTrieImmediateWriter.Entry(new byte[0], new byte[] {6}));
+    for (int ck = 0; ck < 3; ck++) {
+      byte[] ckKey =
+          ByteComparableEncoder.encodeClustering(
+              layout.clusteringComponents,
+              Collections.singletonList(ByteBuffer.allocate(4).putInt(0, ck)));
+      live.add(new OnDiskTrieImmediateWriter.Entry(ckKey, new byte[] {8}));
+    }
+    byte[] trieBytes = OnDiskTrieImmediateWriter.write(live);
+    TrieRows.Segment segment =
+        new TrieRows.Segment(
+            (byte) (TrieRows.SEGMENT_FLAG_SINGLE_PARTITION | TrieRows.SEGMENT_FLAG_HAS_ROW_ORDER),
+            3,
+            ByteBuffer.allocate(4).putInt(0, 7),
+            trieBytes,
+            new int[] {2, 0, 1});
+    RowsMetadata metadata =
+        new RowsMetadata(
+            Collections.singletonList(new ColumnSpec("ks", "table", "ck", 0, intType)),
+            null,
+            null,
+            null);
     return new TrieRows(metadata, layout, Collections.singletonList(segment));
   }
 }
